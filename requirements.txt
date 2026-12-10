@@ -13,4 +13,4 @@ websocket-client==1.7.0
 beautifulsoup4==4.15.0
 pydantic==2.14.4
 openpyxl==3.1.2
-reportlab==5.0.1
+reportlab==5.1.3
