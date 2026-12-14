@@ -25,6 +25,7 @@ import io
 import itertools
 import re
 import shutil
+import struct
 import tempfile
 import unicodedata
 import zipfile
@@ -40,6 +41,12 @@ csv.field_size_limit(CELULA_MAX)
 
 _EXT_DADOS = (".csv", ".txt", ".tsv", ".tab", ".xlsx", ".xlsm")
 _EXT_PLANILHA = (".xlsx", ".xlsm")
+# pre-visualizacao de arquivo compactado maior que o teto dela: quanto descompacta
+PREVIA_DESCOMPACTADA_MAX = 64 * 1024 * 1024
+# .xlsx: as folhas sao lidas em fluxo, mas o resto (tabela de textos, estilos)
+# vai inteiro para a memoria — acima disto a planilha e recusada com o motivo
+XLSX_FIXO_MAX = 256 * 1024 * 1024
+_GRANDE = "o arquivo é grande demais para a pré-visualização — salve a fonte e use \"coletar agora\""
 _SEPARADORES = (";", ",", "\t", "|")
 _PAGINA = (b"<!doctype html", b"<html", b"<head", b"<body")
 
@@ -251,10 +258,27 @@ def _linhas_texto(bruto: IO[bytes], linha_cabecalho: int, incompleto: bool = Fal
 # ---------- planilha .xlsx ----------
 
 
+def _confere_xlsx(arq: IO[bytes]) -> None:
+    try:
+        with zipfile.ZipFile(arq) as z:
+            fixo = sum(m.file_size for m in z.infolist()
+                       if m.filename.lower().endswith((".xml", ".rels"))
+                       and not m.filename.lower().startswith("xl/worksheets/"))
+    except (zipfile.BadZipFile, OSError, ValueError):
+        return  # quem abre a planilha da o erro, com o motivo
+    finally:
+        arq.seek(0)
+    if fixo > XLSX_FIXO_MAX:
+        raise ArquivoIlegivel(f"a planilha tem {fixo // 2**20} MB de textos e estilos, que teriam de ir inteiros "
+                              "para a memória — use o modo \"arquivo\" para guardá-la como está, ou peça os "
+                              "dados em CSV")
+
+
 def _linhas_xlsx(arq: IO[bytes], padrao_aba: str, linha_cabecalho: int,
                  extra: dict | None = None) -> Iterator[dict]:
     import openpyxl
 
+    _confere_xlsx(arq)
     try:
         wb = openpyxl.load_workbook(arq, read_only=True, data_only=True)
     except Exception as exc:  # zip quebrado, xml invalido, senha...
@@ -319,10 +343,16 @@ def _linhas_zip(arq: IO[bytes], padrao: str, padrao_aba: str, linha_cabecalho: i
                 raise ArquivoIlegivel(f"o arquivo {m.filename!r} dentro do .zip tem {m.file_size // 2**20} MB "
                                       f"descompactado, acima do limite de {limite // 2**20} MB "
                                       "(DESCOMPACTADO_MAX_BYTES)")
+            planilha = m.filename.lower().endswith(_EXT_PLANILHA)
+            if planilha and m.file_size > config.ARQUIVO_MAX_BYTES:
+                # um CSV e lido direto do .zip; a planilha tem de ser copiada para o disco
+                raise ArquivoIlegivel(f"a planilha {m.filename!r} dentro do .zip tem {m.file_size // 2**20} MB, "
+                                      f"acima do limite de {config.ARQUIVO_MAX_BYTES // 2**20} MB "
+                                      "(ARQUIVO_MAX_BYTES)")
             extra = {"arquivo": m.filename.replace("\\", "/").rsplit("/", 1)[-1]} if marcar else None
             try:
                 with z.open(m) as f:
-                    if m.filename.lower().endswith(_EXT_PLANILHA):
+                    if planilha:
                         # a planilha precisa de arquivo posicionavel: copia para o disco
                         with tempfile.TemporaryFile() as tmp:
                             shutil.copyfileobj(f, tmp, 1024 * 1024)
@@ -332,6 +362,121 @@ def _linhas_zip(arq: IO[bytes], padrao: str, padrao_aba: str, linha_cabecalho: i
             except (zipfile.BadZipFile, zlib.error, EOFError, NotImplementedError) as exc:
                 raise ArquivoIlegivel(f"o arquivo {m.filename!r} dentro do .zip está corrompido "
                                       f"ou usa uma compactação que não leio ({exc})") from exc
+
+
+# ---------- pre-visualizacao de arquivo maior que o teto dela ----------
+# So o comeco do arquivo foi baixado. Num .zip o indice fica no fim e nao veio:
+# os arquivos de dentro sao lidos em sequencia, pelos cabecalhos locais.
+
+_CAB_LOCAL = struct.Struct("<4sHHHHHIIIHH")
+
+
+def _descompacta(arq: IO[bytes], desc, entrada_max: int | None = None) -> tuple[IO[bytes], int]:
+    """Descompacta de `arq` (da posicao atual) o que houver, ate
+    PREVIA_DESCOMPACTADA_MAX, para um arquivo temporario. Devolve (arquivo no
+    comeco, bytes de entrada que sobraram depois do fim do fluxo)."""
+    tmp = tempfile.TemporaryFile()
+    try:
+        total, dados = 0, b""
+        while total < PREVIA_DESCOMPACTADA_MAX and not desc.eof:
+            if not dados:
+                n = 64 * 1024 if entrada_max is None else min(64 * 1024, entrada_max)
+                dados = arq.read(n) if n else b""
+                if not dados:
+                    break
+                if entrada_max is not None:
+                    entrada_max -= len(dados)
+            # com teto por chamada: um trecho pequeno nao vira gigabytes na memoria
+            saida = desc.decompress(dados, min(1024 * 1024, PREVIA_DESCOMPACTADA_MAX - total))
+            dados = desc.unconsumed_tail
+            tmp.write(saida)
+            total += len(saida)
+        tmp.seek(0)
+        return tmp, len(desc.unused_data) + len(dados)
+    except zlib.error as exc:
+        tmp.close()
+        raise ArquivoIlegivel(f"o arquivo compactado está corrompido ({exc})") from exc
+    except BaseException:
+        tmp.close()
+        raise
+
+
+def _comeco_do_zip(arq: IO[bytes], padrao: str, linha_cabecalho: int, notas: list | None) -> Iterator[dict]:
+    """As linhas do 1o arquivo de texto de um .zip cortado (ou do que `padrao`
+    escolhe), ate onde o download chegou."""
+    arq.seek(0)
+    for _ in range(2000):
+        cab = arq.read(_CAB_LOCAL.size)
+        if len(cab) < _CAB_LOCAL.size or not cab.startswith(b"PK\x03\x04"):
+            break
+        _, _, flags, metodo, _, _, _, csize, _, nlen, elen = _CAB_LOCAL.unpack(cab)
+        nome = arq.read(nlen).decode("utf-8" if flags & 0x800 else "cp437", errors="replace")
+        extra = arq.read(elen)
+        if csize == 0xFFFFFFFF:  # zip64: o tamanho de verdade vai no campo extra
+            csize, i = 0, 0
+            while i + 4 <= len(extra):
+                tag, tam = struct.unpack_from("<HH", extra, i)
+                if tag == 1 and tam >= 16:
+                    csize = struct.unpack_from("<Q", extra, i + 12)[0]
+                    break
+                i += 4 + tam
+        sem_tamanho = bool(flags & 0x8) and not csize  # tamanho so depois dos dados
+        curto = nome.replace("\\", "/").rsplit("/", 1)[-1]
+        if padrao:
+            serve = _casa(padrao, nome) or _casa(padrao, curto)
+        else:
+            serve = nome.lower().endswith(_EXT_DADOS) and not _oculto(nome)
+        if serve and nome.lower().endswith(_EXT_PLANILHA):
+            break  # uma planilha precisa do arquivo inteiro
+        if serve and not nome.endswith("/"):
+            if flags & 0x1:
+                raise ArquivoIlegivel(f"o arquivo {nome!r} dentro do .zip tem senha")
+            if metodo == 8:
+                tmp, _ = _descompacta(arq, zlib.decompressobj(-15))
+            elif metodo == 0 and not sem_tamanho:
+                tmp = tempfile.TemporaryFile()
+                tmp.write(arq.read(min(csize, PREVIA_DESCOMPACTADA_MAX)))
+                tmp.seek(0)
+            else:
+                break
+            with tmp:
+                if notas is not None:
+                    notas.append(f"arquivo grande: a pré-visualização leu só o começo de {curto!r}, o primeiro "
+                                 "arquivo de dados do .zip" if not padrao else
+                                 f"arquivo grande: a pré-visualização leu só o começo de {curto!r}")
+                yield from _linhas_texto(tmp, linha_cabecalho, incompleto=True)
+            return
+        # nao e este: pula para o proximo cabecalho
+        if not sem_tamanho:
+            arq.seek(csize, 1)
+        elif metodo == 8:
+            tmp, sobra = _descompacta(arq, zlib.decompressobj(-15))
+            tmp.close()
+            arq.seek(-sobra, 1)
+            depois = arq.read(24)  # o resumo que vem depois dos dados tem de 12 a 24 bytes
+            pos = depois.find(b"PK\x03\x04")
+            if pos < 0:
+                break
+            arq.seek(pos - len(depois), 1)
+        else:
+            break
+    raise ArquivoIlegivel(_GRANDE)
+
+
+def _linhas_do_comeco(arq: IO[bytes], padrao: str, linha_cabecalho: int, notas: list | None) -> Iterator[dict]:
+    arq.seek(0)
+    inicio = arq.read(4)
+    arq.seek(0)
+    if inicio.startswith(b"PK\x03\x04"):
+        yield from _comeco_do_zip(arq, padrao, linha_cabecalho, notas)
+    elif inicio.startswith(b"\x1f\x8b"):
+        tmp, _ = _descompacta(arq, zlib.decompressobj(31))  # 31 = formato gzip
+        with tmp:
+            yield from _linhas_texto(tmp, linha_cabecalho, incompleto=True)
+    elif _tipo(arq) != "texto":  # .xls, PDF...: sai daqui com a recusa de sempre
+        raise ArquivoIlegivel(_GRANDE)
+    else:
+        yield from _linhas_texto(arq, linha_cabecalho, incompleto=True)
 
 
 def _tipo(arq: IO[bytes]) -> str:
@@ -367,22 +512,17 @@ def _tipo(arq: IO[bytes]) -> str:
 
 
 def linhas(arq: IO[bytes], caminho: str = "", linha_cabecalho: int = 1,
-           incompleto: bool = False) -> Iterator[dict]:
+           incompleto: bool = False, notas: list | None = None) -> Iterator[dict]:
     """As linhas de `arq` (arquivo binario posicionavel) como dicts.
-    `incompleto`: o download parou no limite da previa — so um CSV puro da para
-    ler assim (sem a ultima linha)."""
+    `incompleto`: o download parou no limite da pre-visualizacao — le o comeco
+    de um CSV, solto ou compactado (.zip/.gz), sem a ultima linha; uma planilha
+    .xlsx precisa do arquivo inteiro. `notas` recebe o que foi lido nesse caso."""
     caminho = (caminho or "").strip()
     membro, tem_aba, aba = caminho.partition("!")
-    try:
-        tipo = _tipo(arq)
-    except ArquivoIlegivel:
-        if incompleto:
-            raise ArquivoIlegivel("o arquivo é grande demais para a pré-visualização — "
-                                  "salve a fonte e use \"coletar agora\"") from None
-        raise
-    if incompleto and tipo != "texto":
-        raise ArquivoIlegivel("o arquivo é grande demais para a pré-visualização — "
-                              "salve a fonte e use \"coletar agora\"")
+    if incompleto:
+        yield from _linhas_do_comeco(arq, membro.strip(), linha_cabecalho, notas)
+        return
+    tipo = _tipo(arq)
     if tipo == "xlsx":
         yield from _linhas_xlsx(arq, (aba if tem_aba else caminho).strip(), linha_cabecalho)
     elif tipo == "zip":
@@ -394,4 +534,4 @@ def linhas(arq: IO[bytes], caminho: str = "", linha_cabecalho: int = 1,
             except (OSError, EOFError) as exc:
                 raise ArquivoIlegivel(f"o arquivo .gz está corrompido ou incompleto ({exc})") from exc
     else:
-        yield from _linhas_texto(arq, linha_cabecalho, incompleto)
+        yield from _linhas_texto(arq, linha_cabecalho)

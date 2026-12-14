@@ -137,6 +137,11 @@ def com_dimensao_errada(dados: bytes) -> bytes:
 
 Z = com_dimensao_errada(xlsx({"d": [["a", "b"], [1, 2], [3, 4]]}))
 check(le(Z) == [{"a": 1, "b": 2}, {"a": 3, "b": 4}], "xlsx com a area declarada errada (A1): le tudo assim mesmo")
+antes = planilha.XLSX_FIXO_MAX
+planilha.XLSX_FIXO_MAX = 100
+m = recusa(X)
+planilha.XLSX_FIXO_MAX = antes
+check("textos e estilos" in m and "modo \"arquivo\"" in m, f"xlsx com textos demais para a memoria: recusado antes de abrir ({m[:80]})")
 
 
 # ---------- 3. .zip e .gz ----------
@@ -169,6 +174,13 @@ config.DESCOMPACTADO_MAX_BYTES = 5
 m = recusa(ZP)
 config.DESCOMPACTADO_MAX_BYTES = antes
 check("acima do limite" in m and "DESCOMPACTADO_MAX_BYTES" in m, f"zip: arquivo maior que o teto descompactado e recusado ({m})")
+antes = config.ARQUIVO_MAX_BYTES
+config.ARQUIVO_MAX_BYTES = 100
+m = recusa(ZX)
+ok_csv = le(ZP) == esperado
+config.ARQUIVO_MAX_BYTES = antes
+check("ARQUIVO_MAX_BYTES" in m and "planilha" in m, f"planilha grande dentro de .zip (iria para o disco): recusada ({m[:90]})")
+check(ok_csv, "o mesmo teto nao vale para CSV dentro de .zip, que e lido em fluxo")
 check(le(gzip.compress(b"a;b\n1;2\n3;4\n")) == esperado, "csv compactado em .gz")
 m = recusa(gzip.compress(b"a;b\n1;2\n3;4\n" * 200)[:-12])
 check("corrompido" in m or "incompleto" in m, f".gz cortado: erro claro ({m})")
@@ -192,5 +204,67 @@ m = recusa(X[: len(X) // 2], incompleto=True)
 check("grande demais para a pré-visualização" in m, f"xlsx cortado na pre-visualizacao: mensagem propria ({m})")
 m = recusa(X, incompleto=True)
 check("grande demais para a pré-visualização" in m, "planilha inteira mas marcada como cortada: nao arrisca ler pela metade")
+
+# ---------- 5. pre-visualizacao de arquivo compactado maior que o teto: so veio o comeco ----------
+import random
+
+random.seed(7)
+CSV_GRANDE = b"cod;nome;valor\n" + b"".join(b"%d;linha %d;%d\n" % (i, i, random.getrandbits(60)) for i in range(60_000))
+
+
+def previa(dados: bytes, **kw):
+    notas: list = []
+    return list(planilha.linhas(io.BytesIO(dados), incompleto=True, notas=notas, **kw)), notas
+
+
+def cortado(arquivos: dict, fracao: float = 0.5, nivel=zipfile.ZIP_DEFLATED, destino=None) -> bytes:
+    out = destino or io.BytesIO()
+    with zipfile.ZipFile(out, "w", nivel) as z:
+        for nome, conteudo in arquivos.items():
+            z.writestr(nome, conteudo)
+    dados = (out.b if destino else out).getvalue()
+    return dados[: int(len(dados) * fracao)]
+
+
+r, notas = previa(cortado({"dados/vacinas_2026.csv": CSV_GRANDE}))
+check(10_000 < len(r) < 60_000 and r[0] == {"cod": "0", "nome": "linha 0", "valor": r[0]["valor"]} and r[-1]["nome"] == f"linha {len(r) - 1}",
+      f".zip cortado: le o comeco do CSV de dentro, sem linha pela metade ({len(r)} linhas)")
+check(len(notas) == 1 and "'vacinas_2026.csv'" in notas[0] and "começo" in notas[0], f"e diz o que leu: {notas}")
+r, notas = previa(cortado({"LEIAME.pdf": b"%PDF-1.4 " + b"x" * 5000, "__MACOSX/._a.csv": b"lixo", "a.csv": CSV_GRANDE}))
+check(len(r) > 10_000 and "'a.csv'" in notas[0], f".zip cortado: pula o que nao e arquivo de dados ({len(r)} linhas)")
+r, notas = previa(cortado({"pequeno.csv": b"x;y\n1;2\n", "grande.csv": CSV_GRANDE}), caminho="grande.csv")
+check(len(r) > 10_000 and list(r[0]) == ["cod", "nome", "valor"] and "'grande.csv'" in notas[0],
+      ".zip cortado: respeita o arquivo escolhido")
+r, notas = previa(cortado({"a.csv": CSV_GRANDE}, nivel=zipfile.ZIP_STORED))
+check(len(r) > 10_000, f".zip cortado sem compactacao: le do mesmo jeito ({len(r)} linhas)")
+
+
+class _SoEscrita:  # sem seek/tell: o zipfile grava os tamanhos DEPOIS dos dados (como quem gera o .zip em fluxo)
+    def __init__(self):
+        self.b = io.BytesIO()
+
+    def write(self, d):
+        return self.b.write(d)
+
+    def flush(self):
+        pass
+
+
+r, notas = previa(cortado({"nota.txt.bak": b"nada " * 3000, "a.csv": CSV_GRANDE}, destino=_SoEscrita()))
+check(len(r) > 10_000 and "'a.csv'" in notas[0], f".zip gerado em fluxo (tamanho depois dos dados): le tambem ({len(r)} linhas)")
+m = recusa(cortado({"mapa.shp": random.randbytes(200_000), "a.csv": CSV_GRANDE}, fracao=0.05, nivel=zipfile.ZIP_STORED), incompleto=True)
+check("grande demais para a pré-visualização" in m, "o arquivo de dados comeca depois do trecho baixado: mensagem de sempre")
+m = recusa(cortado({"a.xlsx": X, "b.bin": random.randbytes(50_000)}, nivel=zipfile.ZIP_STORED), incompleto=True)
+check("grande demais para a pré-visualização" in m, "planilha .xlsx dentro de .zip cortado: precisa do arquivo inteiro")
+gz = gzip.compress(CSV_GRANDE)
+r, notas = previa(gz[: len(gz) // 2])
+check(10_000 < len(r) < 60_000 and r[0]["cod"] == "0", f".gz cortado: le o comeco ({len(r)} linhas)")
+antes = planilha.PREVIA_DESCOMPACTADA_MAX
+planilha.PREVIA_DESCOMPACTADA_MAX = 100_000
+r, notas = previa(cortado({"a.csv": b"a;b\n" + b"1;2\n" * 5_000_000}, fracao=0.9))
+planilha.PREVIA_DESCOMPACTADA_MAX = antes
+check(20_000 < len(r) < 26_000, f"arquivo que descompacta para muito mais: para no teto da pre-visualizacao ({len(r)} linhas)")
+m = recusa(b"PK\x03\x04" + b"\x14\x00\x00\x00\x08\x00" + b"\x00" * 16 + b"\x05\x00\x00\x00a.csv" + b"\xff" * 300, incompleto=True)
+check("corrompido" in m, f".zip cortado com dados invalidos: erro claro ({m})")
 
 raise SystemExit(1 if falhas else 0)
