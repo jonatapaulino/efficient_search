@@ -53,6 +53,22 @@ with tempfile.SpooledTemporaryFile() as tmp:
 check(total == 2 and linhas[0] == ["a", "b", "c"] and linhas[2] == ["3", "", "ç"],
       f"CSV une colunas de todas as linhas: {linhas}")
 
+# ---------- CSV: texto com cara de formula nao vira formula na planilha ----------
+perigosas = ["=HYPERLINK(\"http://x\",\"clique\")", "+cmd|' /C calc'!A0", "-2+3+cmd|' /C calc'!A0",
+             "@SUM(1+1)", "\t=1+1", "\r=1+1"]
+mantidas = ["-1.500,00", "+5", "-3.75", "1e-5", "-", "--", "texto - normal", "", None, -12, 3.5]
+with tempfile.SpooledTemporaryFile() as tmp:
+    linhas_in = [{"=cabecalho": v} for v in perigosas + mantidas]
+    tasks._linhas_para_csv(iter(linhas_in), tmp, uuid.uuid4())
+    tmp.seek(0)
+    linhas = list(csv.reader(io.TextIOWrapper(tmp, encoding="utf-8-sig", newline="")))
+check(linhas[0] == ["'=cabecalho"], f"CSV: nome de coluna com cara de formula escapado: {linhas[0]}")
+valores = [ln[0] for ln in linhas[1:]]
+check(valores[:len(perigosas)] == ["'" + v for v in perigosas],
+      f"CSV: =, +, -, @, tab e CR no inicio do texto ganham ' na frente: {valores[:len(perigosas)]}")
+check(valores[len(perigosas):] == ["-1.500,00", "+5", "-3.75", "1e-5", "-", "--", "texto - normal", "", "", "-12", "3.5"],
+      f"CSV: numeros, tracos e texto comum ficam iguais: {valores[len(perigosas):]}")
+
 # ---------- fetch_dataset_mes: sem dados, copia propria, sem regravar igual ----------
 publicados = {}
 tasks._publica_arquivo = lambda tmp, path, size, ct: publicados.__setitem__(path, size)

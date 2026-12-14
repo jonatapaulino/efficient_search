@@ -25,7 +25,8 @@ from sqlalchemy.exc import IntegrityError, OperationalError as SAOperationalErro
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
 from app import (
-    auto_dados, broker, coleta, config, drive, http_client, notificacoes, segredos, spa_js, storage, transparencia,
+    auto_dados, broker, coleta, config, drive, http_client, notificacoes, rede, segredos, spa_js, storage,
+    transparencia,
 )
 from app.celery_app import celery
 from app.database import SessionLocal, init_db
@@ -388,7 +389,7 @@ class TarefaInterrompida(Exception):
 
 def motivo_legivel(exc: BaseException) -> str:
     """Motivo de uma falha em portugues, para o painel."""
-    if isinstance(exc, TarefaInterrompida):
+    if isinstance(exc, (TarefaInterrompida, rede.DestinoBloqueado, ArquivoGrande, http_client.RespostaGrande)):
         return str(exc)
     if isinstance(exc, SoftTimeLimitExceeded):
         return f"passou do tempo limite da tarefa ({config.TAREFA_LIMITE_BRANDO_S // 60} min)"
@@ -695,8 +696,8 @@ def _cabecalho_remoto(url: str) -> tuple[int | None, datetime | None]:
         except (TypeError, ValueError):
             mod = None
         return tam, mod
-    except httpx.HTTPError:
-        return None, None
+    except (httpx.HTTPError, rede.DestinoBloqueado):
+        return None, None  # destino bloqueado: o download em seguida fecha o documento com o motivo
 
 
 def _tamanho_guardado(path: str) -> int | None:
@@ -864,8 +865,8 @@ class _AnexoSumiu(Exception):
 def _baixa_para_tmp(url: str, tmp) -> tuple[bytes, str, str]:
     """Baixa `url` em `tmp` em partes, com teto de tamanho. Devolve (primeiros
     bytes, sha256, content-type). Erro de servidor/rede sobe (tenta de novo)."""
-    limite = config.ANEXO_MAX_BYTES
-    acima = _AnexoInvalido(f"arquivo maior que o limite de {limite // (1024 * 1024)} MB (ANEXO_MAX_BYTES)")
+    limite = config.ARQUIVO_MAX_BYTES
+    acima = _AnexoInvalido(_texto_acima_do_limite(limite))
     sha = hashlib.sha256()
     primeiros, total = b"", 0
     with http_client.new_client() as c, c.stream("GET", url) as resp:
@@ -997,7 +998,7 @@ def _baixa_anexos(spec, dataset, recorte, siglas, job_id, documento_id) -> tuple
                 break
             except SoftTimeLimitExceeded:
                 raise
-            except _AnexoInvalido as exc:
+            except (_AnexoInvalido, rede.DestinoBloqueado) as exc:
                 log.warning("Anexo %s: %s", d.get("url"), exc)
                 _falhou(f"{d.get('nome')}: {exc}")
                 break
@@ -1037,14 +1038,31 @@ def _continua_depois(payload: dict, job_id, documento_id, o_que: str) -> None:
             _fecha_documento(s, documento_id, job_id, status_download=DownloadStatus.FAILED, erro=erro)
 
 
+def _texto_acima_do_limite(limite: int) -> str:
+    return f"arquivo maior que o limite de {limite // (1024 * 1024)} MB (ARQUIVO_MAX_BYTES)"
+
+
+class ArquivoGrande(ValueError):
+    """O arquivo passou de ARQUIVO_MAX_BYTES: o download para (nao adianta
+    tentar de novo)."""
+
+
 def _stream_to_tmp(client: httpx.Client, url: str, tmp, sha) -> tuple[int, bytes, bool]:
-    """Baixa `url` em tmp. Devolve (tamanho, primeiros bytes, magic_truncado)."""
+    """Baixa `url` em tmp. Devolve (tamanho, primeiros bytes, magic_truncado).
+    Passou de ARQUIVO_MAX_BYTES -> ArquivoGrande (antes um arquivo enorme, ou
+    que nunca termina, enchia o disco)."""
     size = 0
     first = b""
     truncated = False
+    limite = config.ARQUIVO_MAX_BYTES
     with client.stream("GET", url) as resp:
         resp.raise_for_status()
+        dito = (getattr(resp, "headers", None) or {}).get("content-length", "")
+        if dito.isdigit() and int(dito) > limite:
+            raise ArquivoGrande(_texto_acima_do_limite(limite))
         for chunk in resp.iter_bytes(256 * 1024):
+            if size + len(chunk) > limite:
+                raise ArquivoGrande(_texto_acima_do_limite(limite))
             if len(first) < len(PDF_MAGIC):
                 first += chunk[: len(PDF_MAGIC) - len(first)]
                 if len(first) >= len(PDF_MAGIC) and not (
@@ -1085,6 +1103,21 @@ class _Cancelado(Exception):
     """O usuario cancelou o job no meio de uma coleta longa."""
 
 
+_INICIO_DE_FORMULA = ("=", "+", "-", "@", "\t", "\r")
+_NUMERO = re.compile(r"[+-]?(?:\d[\d.,]*|[.,]\d+)(?:[eE][+-]?\d+)?%?")
+
+
+def celula_segura(valor):
+    """Texto que o Excel/LibreOffice executaria como formula ao abrir o CSV
+    (=, +, -, @, tab, CR no inicio — ex.: =HYPERLINK(...) vindo de um site)
+    ganha um ' na frente. Numeros ('-1.500,00', '+5') e tracos ('-') ficam
+    como estao: nao sao formula e o dado nao muda."""
+    if (isinstance(valor, str) and valor.startswith(_INICIO_DE_FORMULA)
+            and not _NUMERO.fullmatch(valor.strip()) and valor.strip("- ")):
+        return "'" + valor
+    return valor
+
+
 def _linhas_para_csv(linhas, tmp, job_id: uuid.UUID, documento_id=None) -> tuple[int, int]:
     """Grava `linhas` (dicts) como CSV UTF-8 com BOM no arquivo binario `tmp`.
 
@@ -1092,7 +1125,8 @@ def _linhas_para_csv(linhas, tmp, job_id: uuid.UUID, documento_id=None) -> tuple
     campo que so surge na linha 5.000 nao e mais descartado). Como o
     cabecalho so e conhecido no fim, as linhas passam antes por um arquivo
     temporario (uma linha JSON cada). Cancelamento e atividade (batimento)
-    a cada 2000 linhas. Devolve (total_de_linhas, total_de_colunas)."""
+    a cada 2000 linhas. Texto com cara de formula e escapado (celula_segura),
+    tambem nos nomes de coluna. Devolve (total_de_linhas, total_de_colunas)."""
     colunas: list[str] = []
     conhecidas: set[str] = set()
     total = 0
@@ -1112,10 +1146,11 @@ def _linhas_para_csv(linhas, tmp, job_id: uuid.UUID, documento_id=None) -> tuple
             return 0, 0
         brutas.seek(0)
         texto = io.TextIOWrapper(tmp, encoding="utf-8-sig", newline="", write_through=True)
-        w = csv.DictWriter(texto, fieldnames=colunas, restval="")
-        w.writeheader()
+        w = csv.writer(texto)
+        w.writerow([celula_segura(c) for c in colunas])
         for ln in brutas:
-            w.writerow(json.loads(ln))
+            linha = json.loads(ln)
+            w.writerow([celula_segura(linha.get(c, "")) for c in colunas])
         texto.flush()
         texto.detach()  # solta o wrapper sem fechar `tmp`
     return total, len(colunas)
@@ -1355,6 +1390,12 @@ def download_document(self, payload: dict):
                 log.warning("Download %d terminal (link quebrado): %s", code, url)
                 return
             raise
+        except (ArquivoGrande, rede.DestinoBloqueado) as exc:
+            # terminal: tentar de novo nao muda nada (nem vai para a fila de erros)
+            with SessionLocal() as s:
+                _fecha_documento(s, documento_id, job_id, status_download=DownloadStatus.FAILED, erro=str(exc))
+            log.warning("Download recusado (%s): %s", exc, url)
+            return
         if truncated_magic or len(first) < len(PDF_MAGIC):
             with SessionLocal() as s:
                 _fecha_documento(

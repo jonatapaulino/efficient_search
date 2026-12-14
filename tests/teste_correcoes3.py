@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import update
 
-from app import tasks, transparencia
+from app import config, tasks, transparencia
 from app.database import SessionLocal, init_db
 from app.models import Documento, DownloadStatus, JobPending, JobStatus, ScrapingJob, Secretaria
 
@@ -35,6 +35,10 @@ srv = http.server.ThreadingHTTPServer(
 threading.Thread(target=srv.serve_forever, daemon=True).start()
 url = f"http://127.0.0.1:{srv.server_port}/2024/edital.pdf"
 
+# a protecao de rede barra o proprio computador; o teste libera o 127.0.0.1
+config.DESTINOS_PERMITIDOS = ""
+check(tasks._cabecalho_remoto(url) == (None, None), "sem DESTINOS_PERMITIDOS, 127.0.0.1 nao e acessado")
+config.DESTINOS_PERMITIDOS = "127.0.0.1"
 tam, mod = tasks._cabecalho_remoto(url)
 check(tam == len(corpo) and mod is not None, f"HEAD le tamanho/data sem baixar ({tam}, {mod})")
 
