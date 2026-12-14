@@ -73,6 +73,8 @@ O painel fica em `http://127.0.0.1:8000/ui` **na própria máquina**. Ele **não
   O script só **baixa**: a imagem do ghcr.io e o compose da tag. Ele confere o `/health` e, se a versão nova não ficar saudável em ~2 min, **volta sozinho** para a anterior. Nada é exposto: não há webhook, Watchtower nem acesso de fora.
 - **Voltar para uma versão anterior às correções de segurança** (as que guardam a conexão do Google e a senha do e-mail no volume `segredos-data`): a versão antiga procura esses dados no lugar antigo e não acha — depois de voltar, **conecte a conta Google de novo** no painel e **redigite a senha do e-mail** em *Envios e avisos* → *Aviso por e-mail*. O banco continua compatível (as mudanças nele só acrescentam colunas e tabelas).
 - **Mudanças de configuração nesta versão**: `ANEXO_MAX_BYTES` passou a se chamar `ARQUIVO_MAX_BYTES` (vale para todos os arquivos baixados; padrão 1 GiB); destinos internos passaram a ser bloqueados (veja `DESTINOS_PERMITIDOS` acima).
+- **Bases grandes** (ex.: vacinação, um `.zip` de até 2 GB por mês): o padrão de `ARQUIVO_MAX_BYTES` (1 GiB) recusa o arquivo com o motivo — aumente no `.env` se quiser essas bases. O `.zip` fica no disco só durante a leitura; o CSV de dentro é lido em fluxo, sem ser gravado (teto `DESCOMPACTADO_MAX_BYTES`).
+- **TLS**: nada a configurar. `TLS_CIFRAS_ANTIGAS` e `TLS_COMPLETA_CADEIA` já vêm ligados e não desligam a conferência do certificado (veja *Segurança* no `README.md`).
 - **Antes de atualizar uma instalação que já roda para esta versão**:
   - painel aberto por um nome (Cloudflare Tunnel, proxy): ponha esse nome em `PAINEL_HOSTS` no `.env` **antes** — senão o painel responde 403 a quem o abre pelo nome;
   - troque o `BROWSERLESS_TOKEN` se ainda for o padrão (`scraper`);
