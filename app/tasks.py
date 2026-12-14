@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import logging
+import mimetypes
 import os
 from typing import Optional
 import re
@@ -1141,6 +1142,93 @@ def _stream_to_tmp(client: httpx.Client, url: str, tmp, sha) -> tuple[int, bytes
     return size, first, truncated
 
 
+# ---------- modo "arquivo" da coleta generica: guarda o que vier ----------
+
+_EXT_POR_TIPO = {
+    "text/csv": ".csv", "application/csv": ".csv", "text/tab-separated-values": ".tsv",
+    "application/json": ".json", "application/geo+json": ".geojson", "text/plain": ".txt",
+    "application/xml": ".xml", "text/xml": ".xml", "application/vnd.ms-excel": ".xls",
+    "application/vnd.oasis.opendocument.spreadsheet": ".ods",
+    "application/vnd.google-earth.kml+xml": ".kml", "application/vnd.google-earth.kmz": ".kmz",
+    "application/gzip": ".gz", "application/x-gzip": ".gz", "application/geopackage+sqlite3": ".gpkg",
+}
+# extensao do endereco que diz como a pagina e gerada, nao o que o arquivo e
+_EXT_DE_PAGINA = {".php", ".asp", ".aspx", ".ashx", ".jsp", ".do", ".cgi", ".html", ".htm"}
+
+
+def _fonte_de_arquivo(sec):
+    """A configuracao da fonte, se ela e uma coleta no modo "arquivo" (guardar
+    o arquivo como veio); senao None. Quem decide e a fonte, nao a mensagem na
+    fila: "refazer falhas" e reentregas caem no mesmo caminho."""
+    if sec is None or sec.tipo != "coleta" or (sec.coleta or {}).get("modo") != "arquivo":
+        return None
+    try:
+        return coleta.ColetaConfig(**sec.coleta)
+    except ValueError:
+        return None
+
+
+def _stream_livre(cfg, url: str, tmp):
+    """Baixa `url` em tmp como vier, com os cabecalhos da fonte. Devolve
+    (tamanho, primeiros bytes, sha, content-type, content-disposition)."""
+    limite = config.ARQUIVO_MAX_BYTES
+    sha = hashlib.sha256()
+    size, first = 0, b""
+    with coleta.cliente(cfg, url) as c, c.stream("GET", url) as resp:
+        resp.raise_for_status()
+        dito = resp.headers.get("content-length", "")
+        if dito.isdigit() and int(dito) > limite:
+            raise ArquivoGrande(_texto_acima_do_limite(limite))
+        for chunk in resp.iter_bytes(256 * 1024):
+            if size + len(chunk) > limite:
+                raise ArquivoGrande(_texto_acima_do_limite(limite))
+            if len(first) < 2048:
+                first += chunk[: 2048 - len(first)]
+            sha.update(chunk)
+            tmp.write(chunk)
+            size += len(chunk)
+        return size, first, sha, resp.headers.get("content-type", ""), resp.headers.get("content-disposition", "")
+
+
+def _nome_da_disposicao(valor: str) -> str:
+    """O nome de arquivo de um Content-Disposition (filename*= tem preferencia)."""
+    m = re.search(r"filename\*\s*=\s*([\w-]*)'[^']*'([^;]+)", valor or "", re.I)
+    if m:
+        try:
+            return unquote(m.group(2).strip().strip('"'), encoding=m.group(1) or "utf-8", errors="replace")
+        except LookupError:
+            return unquote(m.group(2).strip().strip('"'))
+    m = re.search(r'filename\s*=\s*(?:"([^"]*)"|([^;]+))', valor or "", re.I)
+    return (m.group(1) or m.group(2) or "").strip() if m else ""
+
+
+def _caminho_livre(sigla: str, url: str, tmp, primeiros: bytes, tipo_http: str, disposicao: str) -> str:
+    """bucket/<sigla>/<ano>/<nome>__<tag><ext>. O nome vem do site
+    (Content-Disposition) ou do endereco; a extensao, do conteudo quando da
+    para reconhecer, senao do nome, senao do tipo informado. A tag (hash do
+    endereco) da um caminho por endereco."""
+    nome = _nome_da_disposicao(disposicao) or unquote(urlparse(url).path).rstrip("/").rsplit("/", 1)[-1]
+    nome = re.sub(r"[^A-Za-z0-9._-]+", "_", nome.replace("\\", "/").rsplit("/", 1)[-1]).strip("._")
+    stem, ext = os.path.splitext(nome)
+    ext = ext.lower()
+    if not re.fullmatch(r"\.[a-z0-9]{1,8}", ext):
+        stem, ext = nome, ""
+    detectada = _extensao_do_conteudo(tmp, primeiros) or (".gz" if primeiros.startswith(b"\x1f\x8b") else None)
+    tmp.seek(0)
+    if detectada and ext not in _MESMO_TIPO.get(detectada, {detectada}):
+        if ext and ext not in _EXT_DE_PAGINA:
+            stem += ext  # "relatorio.v2" continua no nome
+        ext = detectada
+    elif not detectada and (not ext or ext in _EXT_DE_PAGINA):
+        ext = _EXT_POR_TIPO.get((tipo_http or "").split(";")[0].strip().lower(), ".bin")
+    stem = stem[:100].rstrip("._-") or "arquivo"
+    ano = _ano_do_documento(url, stem)
+    if ano == "unknown":
+        ano = f"{datetime.now(timezone.utc):%Y}"
+    tag = hashlib.sha256(url.encode()).hexdigest()[:8]
+    return f"{config.MINIO_BUCKET}/{sigla.lower()}/{ano}/{stem}__{tag}{ext}"
+
+
 def _stream_https_se_preciso(client: httpx.Client, url: str, tmp):
     """Como _stream_to_tmp, mas se o http:// nao conecta (timeout/erro de conexao)
     tenta o mesmo endereco em https:// — ha sites (ex.: saude.pa.gov.br) que so
@@ -1162,6 +1250,26 @@ def _stream_https_se_preciso(client: httpx.Client, url: str, tmp):
             if i == len(alvos) - 1:
                 raise
             log.info("%s nao conectou em http — tentando https", url)
+
+
+def _baixa_documento(url: str, base_url: str | None, tmp):
+    """Download de um documento dos portais (PDF/ZIP): https se o http nao
+    conecta e, num erro 4xx, o mesmo caminho no site-base da fonte. Devolve
+    (tamanho, primeiros bytes, magic_truncado, sha)."""
+    with http_client.new_client() as c:
+        try:
+            return _stream_https_se_preciso(c, url, tmp)
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code
+            alt = _fallback_url(url, base_url) if 400 <= code < 500 else None
+            if alt is None:
+                raise
+            log.info("HTTP %d — tentando mesmo path no host-base: %s", code, alt)
+            tmp.seek(0)
+            tmp.truncate(0)
+            sha = hashlib.sha256()
+            size, first, truncated_magic = _stream_to_tmp(c, alt, tmp, sha)
+            return size, first, truncated_magic, sha
 
 
 class _Cancelado(Exception):
@@ -1407,6 +1515,7 @@ def download_document(self, payload: dict):
         sec = s.get(Secretaria, doc.secretaria_id)
         base_url = sec.url_base if sec else None
         sigla = sec.sigla if sec else "unknown"
+        livre = _fonte_de_arquivo(sec)  # coleta no modo "arquivo": aceita qualquer tipo
         doc_secretaria_id = doc.secretaria_id
         # re-download (force) de um doc que ja gravou o proprio arquivo: mantem o
         # caminho. Docs dedup (hash NULL) apontam pro arquivo de OUTRO doc — nao
@@ -1429,21 +1538,13 @@ def download_document(self, payload: dict):
     size = 0
     first = b""
     truncated_magic = False
+    tipo_http = disposicao = ""
     with tempfile.SpooledTemporaryFile(max_size=SPOOL_MAX_BYTES) as tmp:
         try:
-            with http_client.new_client() as c:
-                try:
-                    size, first, truncated_magic, sha = _stream_https_se_preciso(c, url, tmp)
-                except httpx.HTTPStatusError as exc:
-                    code = exc.response.status_code
-                    alt = _fallback_url(url, base_url) if 400 <= code < 500 else None
-                    if alt is None:
-                        raise
-                    log.info("HTTP %d — tentando mesmo path no host-base: %s", code, alt)
-                    tmp.seek(0)
-                    tmp.truncate(0)
-                    sha = hashlib.sha256()
-                    size, first, truncated_magic = _stream_to_tmp(c, alt, tmp, sha)
+            if livre is not None:
+                size, first, sha, tipo_http, disposicao = _stream_livre(livre, url, tmp)
+            else:
+                size, first, truncated_magic, sha = _baixa_documento(url, base_url, tmp)
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
             if 400 <= code < 500 and code not in (408, 429):
@@ -1461,7 +1562,20 @@ def download_document(self, payload: dict):
                 _fecha_documento(s, documento_id, job_id, status_download=DownloadStatus.FAILED, erro=str(exc))
             log.warning("Download recusado (%s): %s", exc, url)
             return
-        if truncated_magic or len(first) < len(PDF_MAGIC):
+        if livre is not None:
+            motivo = None
+            if not size:
+                motivo = "o site devolveu um arquivo vazio"
+            elif coleta.parece_pagina(first, tipo_http):
+                motivo = ("o endereço devolveu uma página (HTML), não um arquivo — "
+                          "pode ser tela de erro ou de login")
+            if motivo:
+                with SessionLocal() as s:
+                    _fecha_documento(s, documento_id, job_id, magic_byte_valido=False,
+                                     status_download=DownloadStatus.FAILED, erro=motivo)
+                log.warning("Arquivo recusado (%s): %s", motivo, url)
+                return
+        elif truncated_magic or len(first) < len(PDF_MAGIC):
             with SessionLocal() as s:
                 _fecha_documento(
                     s, documento_id, job_id,
@@ -1508,11 +1622,22 @@ def download_document(self, payload: dict):
         # UNIQUE global, entao a copia fica sem hash (o dono do hash e o outro).
         guarda_hash = dupe is None
 
-        path = caminho_proprio or _minio_path(sigla, url)
+        if caminho_proprio:
+            path = caminho_proprio
+        elif livre is not None:
+            path = _caminho_livre(sigla, url, tmp, first, tipo_http, disposicao)
+        else:
+            path = _minio_path(sigla, url)
         if compartilhado:
             path = _caminho_com_versao(caminho_proprio, digest)
 
-        _publica_arquivo(tmp, path, size, _TIPOS.get(os.path.splitext(path)[1].lower(), "application/pdf"))
+        ext = os.path.splitext(path)[1].lower()
+        if livre is not None:
+            tipo = _TIPOS.get(ext) or mimetypes.guess_type(path)[0] or "application/octet-stream"
+        else:
+            tipo = _TIPOS.get(ext, "application/pdf")
+        tmp.seek(0)
+        _publica_arquivo(tmp, path, size, tipo)
 
         with SessionLocal() as s:
             try:
@@ -2438,7 +2563,7 @@ def _coleta_de_arquivos(job_id: uuid.UUID, secretaria_id: uuid.UUID, sigla: str,
             _inc_pending(s, job_id)
             filhos.append(_filho("download_document", _id_tarefa(job_id, "doc", doc_id),
                                  _payload_download(u, job_id, secretaria_id, doc_id), doc_id))
-        extra = {"progresso_json": json.dumps({"aviso": avisos[0]}, ensure_ascii=False)} if avisos else {}
+        extra = {"progresso_json": json.dumps({"aviso": " · ".join(avisos)}, ensure_ascii=False)} if avisos else {}
         s.execute(
             update(ScrapingJob).where(ScrapingJob.id == job_id)
             .values(total_pdfs_encontrados=len(filhos), ja_existiam=ja, **extra)
@@ -2446,6 +2571,55 @@ def _coleta_de_arquivos(job_id: uuid.UUID, secretaria_id: uuid.UUID, sigla: str,
         finish_task_unit(s, job_id, unidade, filhos)  # a propria leitura da lista terminou
     _publica_filhos(job_id, unidade, filhos)
     log.info("Coleta %s: %d arquivos na lista, %d novos", sigla, len(urls), len(filhos))
+
+
+def _coleta_de_arquivo(job_id: uuid.UUID, secretaria_id: uuid.UUID, sigla: str, cfg,
+                       unidade: str | None = None) -> None:
+    """Modo 'arquivo' de uma fonte de coleta: cada endereco (um por combinacao
+    das variaveis) entra na fila de download e e guardado como veio. Um
+    endereco ja baixado por esta fonte volta para a fila — o download confere
+    tamanho e data no site e so baixa de novo se o arquivo mudou."""
+    if _ja_feita(job_id, unidade):
+        return  # reentrega: os enderecos ja foram postos na fila
+    urls = list(dict.fromkeys(normalize_url(u) for u in coleta.enderecos(cfg)))
+    filhos, ja = [], 0
+    with SessionLocal() as s:
+        if not _trava_job_ativo(s, job_id):
+            log.info("Job %s nao esta mais em andamento — arquivos de %s descartados", job_id, sigla)
+            return
+        for u in urls:
+            doc_id = s.execute(
+                pg_insert(Documento)
+                .values(secretaria_id=secretaria_id, job_id=job_id, url_origem=u,
+                        status_download=DownloadStatus.PENDING)
+                .on_conflict_do_nothing(index_elements=["url_origem"])
+                .returning(Documento.id)
+            ).scalar_one_or_none()
+            if doc_id is None:
+                # created_at = agora: senao o reconciliador ve o doc re-enfileirado
+                # como orfao antigo e o encerra no meio da fila
+                doc_id = s.execute(
+                    update(Documento)
+                    .where(Documento.url_origem == u, Documento.secretaria_id == secretaria_id,
+                           Documento.job_id.is_distinct_from(job_id),
+                           Documento.status_download != DownloadStatus.PENDING)
+                    .values(job_id=job_id, status_download=DownloadStatus.PENDING, created_at=func.now())
+                    .returning(Documento.id)
+                ).scalar_one_or_none()
+            if doc_id is None:
+                if _de_outra_tarefa(s, u, job_id):
+                    ja += 1  # de outra fonte, ou ainda na fila de outra tarefa
+                continue
+            _inc_pending(s, job_id)
+            filhos.append(_filho("download_document", _id_tarefa(job_id, "doc", doc_id),
+                                 _payload_download(u, job_id, secretaria_id, doc_id), doc_id))
+        s.execute(
+            update(ScrapingJob).where(ScrapingJob.id == job_id)
+            .values(total_pdfs_encontrados=len(filhos), ja_existiam=ja)
+        )
+        finish_task_unit(s, job_id, unidade, filhos)
+    _publica_filhos(job_id, unidade, filhos)
+    log.info("Coleta %s: %d endereco(s) de arquivo, %d na fila", sigla, len(urls), len(filhos))
 
 
 def _falha_da_lista(job_id, unidade, motivo: str) -> None:
@@ -2480,7 +2654,17 @@ def coletar_fonte(self, payload: dict):
             log.error("Fonte %s sem configuracao de coleta", secretaria_id)
             finish_task_unit(s, job_id, self.request.id)
             return
-        sigla, cfg = sec.sigla, coleta.ColetaConfig(**sec.coleta)
+        sigla = sec.sigla
+        try:
+            cfg = coleta.ColetaConfig(**sec.coleta)
+        except ValueError as exc:
+            # configuracao que deixou de valer (ex.: limite de combinacoes
+            # diminuido): falha com o motivo, em vez de ir para a fila de erros
+            log.warning("Coleta %s: configuracao invalida: %s", sigla, exc)
+            finish_task_unit(s, job_id, self.request.id)
+            _falha_da_raiz(job_id, "A configuração da fonte não é mais válida — abra a fonte, "
+                                   "use \"Testar\" e salve de novo")
+            return
         s.execute(
             update(ScrapingJob).where(ScrapingJob.id == job_id).values(total_pdfs_encontrados=1)
         )
@@ -2489,6 +2673,8 @@ def coletar_fonte(self, payload: dict):
 
     if cfg.modo == "arquivos":
         return _coleta_de_arquivos(job_id, secretaria_id, sigla, cfg, self.request.id)
+    if cfg.modo == "arquivo":
+        return _coleta_de_arquivo(job_id, secretaria_id, sigla, cfg, self.request.id)
 
     agora = datetime.now(timezone.utc)
     url_origem = f"coleta://{sigla}/{job_id}"
@@ -2520,7 +2706,7 @@ def coletar_fonte(self, payload: dict):
         mais): fica no job para o painel mostrar junto do resultado."""
         if avisos:
             s.execute(update(ScrapingJob).where(ScrapingJob.id == job_id)
-                      .values(progresso_json=json.dumps({"aviso": avisos[0]}, ensure_ascii=False)))
+                      .values(progresso_json=json.dumps({"aviso": " · ".join(avisos)}, ensure_ascii=False)))
 
     with tempfile.SpooledTemporaryFile(max_size=SPOOL_MAX_BYTES) as tmp:
         try:

@@ -639,9 +639,19 @@ def _erro_legivel(exc: Exception) -> str:
 
 def _destino_ok(cfg: coleta.ColetaConfig) -> None:
     try:
-        coleta.checa_destino(cfg.url.replace("{page}", str(cfg.pagina_inicial)))
+        coleta.checa_destino(coleta.primeiro_endereco(cfg))
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+
+
+@router.get("/coletas/catalogo")
+def catalogo_de_bases():
+    """Bases publicas ja conferidas: as que tem coleta automatica vem com a
+    configuracao pronta (o painel preenche o formulario); as outras, com o
+    motivo e o jeito de obter os dados."""
+    from app import catalogo_bases
+
+    return catalogo_bases.lista()
 
 
 @router.post("/coletas", response_model=SecretariaOut, status_code=status.HTTP_201_CREATED)
