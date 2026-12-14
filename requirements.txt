@@ -9,6 +9,8 @@ psycopg[binary]==3.3.9
 minio==7.2.20
 google-api-python-client==2.201.0
 httpx==0.28.1
+# confere a cadeia de certificados buscada pelo TLS da coleta (app/tls.py)
+cryptography==51.0.1
 websocket-client==1.7.0
 beautifulsoup4==4.15.0
 regex==2026.12.10
