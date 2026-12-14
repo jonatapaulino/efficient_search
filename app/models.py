@@ -114,6 +114,11 @@ class Documento(Base):
     # coletas longas, a cada poucos minutos): o reconciliador nao trata como
     # perdido um documento que esta sendo processado
     atividade_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # unidade de dataset com a planilha gravada mas anexos que nao vieram (o
+    # motivo fica em 'erro'): True = falha passageira, a unidade e refeita na
+    # proxima coleta so por causa deles; False = so falhas definitivas (o site
+    # recusa o arquivo); None = nada faltou (ou nao e dataset com anexos)
+    anexos_pendentes: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
     secretaria: Mapped[Secretaria] = relationship(back_populates="documentos")
     job: Mapped[ScrapingJob] = relationship(back_populates="documentos")

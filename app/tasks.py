@@ -205,6 +205,7 @@ def _fecha_documento(session, documento_id: uuid.UUID, job_id: uuid.UUID | None,
     anterior, job_do_doc = (linha[0], linha[1]) if linha else (None, None)
     if values.get("status_download") in (DownloadStatus.SUCCESS, DownloadStatus.SEM_DADOS):
         values.setdefault("erro", None)  # deu certo: apaga o motivo de uma falha antiga
+    values.setdefault("anexos_pendentes", None)  # so a coleta de dataset marca (ver fetch_dataset_mes)
     session.execute(update(Documento).where(Documento.id == documento_id).values(**values))
     if anterior == DownloadStatus.PENDING:
         finish_task_unit(session, job_id)  # faz o commit
@@ -429,15 +430,30 @@ def _falha_da_raiz(job_id, motivo: str) -> None:
             s.commit()
 
 
+# voltas a fila mais espacadas que isto nao se somam: a mensagem venenosa volta
+# logo (o processo morre e a mensagem e reentregue em minutos, no maximo umas
+# horas se esperou a vez no worker); reinicio do sistema numa atualizacao ou um
+# canal fechado pelo RabbitMQ sao raros e espacados — somados por dias, mandavam
+# uma tarefa saudavel para a fila de erros
+_JANELA_REENTREGA = timedelta(hours=12)
+
+
 def _conta_reentrega(task_id: str) -> int:
-    """Soma uma volta a fila desta mensagem (processo morreu no meio)."""
+    """Soma uma volta a fila desta mensagem (processo morreu no meio); recomeca
+    do 1 se a volta anterior foi ha mais de _JANELA_REENTREGA."""
     with SessionLocal() as s:
         n = s.execute(
             pg_insert(TarefaReentrega)
             .values(task_id=str(task_id)[:64], entregas=1)
             .on_conflict_do_update(
                 index_elements=["task_id"],
-                set_={"entregas": TarefaReentrega.entregas + 1, "atualizada_em": func.now()},
+                set_={
+                    "entregas": case(
+                        (TarefaReentrega.atualizada_em < func.now() - _JANELA_REENTREGA, 1),
+                        else_=TarefaReentrega.entregas + 1,
+                    ),
+                    "atualizada_em": func.now(),
+                },
             )
             .returning(TarefaReentrega.entregas)
         ).scalar_one()
@@ -835,7 +851,13 @@ _MESMO_TIPO = {
 
 class _AnexoInvalido(Exception):
     """O site devolveu algo que nao e o arquivo (pagina de erro, vazio, grande
-    demais, acesso negado): conta como falha do anexo, sem repetir agora."""
+    demais, acesso negado): conta como falha do anexo, sem repetir agora.
+    definitiva: repetir na proxima coleta nao adianta (acesso negado, acima do
+    teto) — a unidade nao fica pendente por causa dele."""
+
+    def __init__(self, msg: str, definitiva: bool = False):
+        super().__init__(msg)
+        self.definitiva = definitiva
 
 
 def _extensao_do_zip(tmp) -> str:
@@ -904,7 +926,7 @@ def _baixa_para_tmp(url: str, tmp) -> tuple[bytes, str, str]:
     """Baixa `url` em `tmp` em partes, com teto de tamanho. Devolve (primeiros
     bytes, sha256, content-type). Erro de servidor/rede sobe (tenta de novo)."""
     limite = config.ARQUIVO_MAX_BYTES
-    acima = _AnexoInvalido(_texto_acima_do_limite(limite))
+    acima = _AnexoInvalido(_texto_acima_do_limite(limite), definitiva=True)
     sha = hashlib.sha256()
     primeiros, total = b"", 0
     with http_client.new_client() as c, c.stream("GET", url) as resp:
@@ -912,7 +934,7 @@ def _baixa_para_tmp(url: str, tmp) -> tuple[bytes, str, str]:
         if code in (404, 410):
             raise _AnexoSumiu()
         if 400 <= code < 500 and code not in (408, 429):
-            raise _AnexoInvalido(f"o site respondeu HTTP {code}")
+            raise _AnexoInvalido(f"o site respondeu HTTP {code}", definitiva=True)
         resp.raise_for_status()  # 5xx/408/429: transitorio
         dito = resp.headers.get("content-length", "")
         if dito.isdigit() and int(dito) > limite:
@@ -1002,20 +1024,24 @@ def _baixa_anexo(dataset: str, doc: dict, seen: Optional[dict] = None) -> str:
     return "novo"
 
 
-def _baixa_anexos(spec, dataset, recorte, siglas, job_id, documento_id) -> tuple[int, int, list]:
-    """Baixa os anexos do periodo. Devolve (novos, falhas, motivos das primeiras).
+def _baixa_anexos(spec, dataset, recorte, siglas, job_id, documento_id) -> tuple[int, int, list, int]:
+    """Baixa os anexos do periodo. Devolve (novos, falhas, motivos das
+    primeiras, pendentes).
 
     Falha = o coletor nao conseguiu listar os anexos de um processo ({'falha':
     ...}) ou o anexo nao veio (erro que nao e 404/410 depois de 3 tentativas,
-    pagina no lugar do arquivo, grande demais). Antes so ia para o log e a
-    unidade terminava como sucesso — o anexo faltava para sempre."""
-    n_ok = n_falhas = 0
+    pagina no lugar do arquivo, grande demais). Antes so ia para o log e o
+    anexo faltava para sempre. Pendente = falha que vale repetir na proxima
+    coleta (rede, servidor, pagina de erro); acesso negado (4xx), acima do teto
+    e destino bloqueado sao definitivas (so aparecem no motivo)."""
+    n_ok = n_falhas = n_pendentes = 0
     motivos: list[str] = []
     seen: dict = {}
 
-    def _falhou(msg: str) -> None:
-        nonlocal n_falhas
+    def _falhou(msg: str, definitiva: bool = False) -> None:
+        nonlocal n_falhas, n_pendentes
         n_falhas += 1
+        n_pendentes += not definitiva
         if len(motivos) < 10:
             motivos.append(msg[:300])
 
@@ -1026,7 +1052,7 @@ def _baixa_anexos(spec, dataset, recorte, siglas, job_id, documento_id) -> tuple
         _batimento(job_id, documento_id)
         if "falha" in d:
             log.warning("%s: %s", dataset, d["falha"])
-            _falhou(str(d["falha"]))
+            _falhou(str(d["falha"]), definitiva=bool(d.get("definitiva")))
             continue
         resultado = None
         # ate 3 tentativas: o servidor as vezes fecha a conexao no meio do arquivo
@@ -1038,7 +1064,8 @@ def _baixa_anexos(spec, dataset, recorte, siglas, job_id, documento_id) -> tuple
                 raise
             except (_AnexoInvalido, rede.DestinoBloqueado) as exc:
                 log.warning("Anexo %s: %s", d.get("url"), exc)
-                _falhou(f"{d.get('nome')}: {exc}")
+                _falhou(f"{d.get('nome')}: {exc}",
+                        definitiva=isinstance(exc, rede.DestinoBloqueado) or exc.definitiva)
                 break
             except Exception as exc:
                 if tentativa == 3:
@@ -1050,7 +1077,7 @@ def _baixa_anexos(spec, dataset, recorte, siglas, job_id, documento_id) -> tuple
         n_ok += resultado == "novo"
         if resultado != "existe":  # so espera depois de ir ao site
             time.sleep(config.DOWNLOAD_DELAY_SECONDS)
-    return n_ok, n_falhas, motivos
+    return n_ok, n_falhas, motivos, n_pendentes
 
 
 def _continua_depois(payload: dict, job_id, documento_id, o_que: str) -> None:
@@ -2146,7 +2173,9 @@ def discover_dataset(self, payload: dict):
                     situacoes = [DownloadStatus.FAILED]
                     if _recorte_recente(recorte):
                         situacoes.append(DownloadStatus.SEM_DADOS)
-                    refazer = refazer & Documento.status_download.in_(situacoes)
+                    # planilha ja gravada com anexos que falharam de passagem: refaz por eles
+                    refazer = refazer & (Documento.status_download.in_(situacoes)
+                                         | Documento.anexos_pendentes.is_(True))
                 doc_id = s.execute(
                     update(Documento)
                     .where(refazer)
@@ -2217,9 +2246,13 @@ def fetch_dataset_mes(self, payload: dict):
     # roda antes, pois cada um vai pra <SIGLA>/<dataset>/documentos/.
     falhas = list(payload.get("falhas_anexos") or [])
     n_falhas = int(payload.get("n_falhas_anexos") or 0)
+    # continuacao enfileirada por uma versao anterior (sem a chave): trata as
+    # falhas como passageiras — a unidade e refeita, nada se perde
+    n_pendentes = int(payload.get("n_pendentes_anexos", n_falhas) or 0)
     if spec.iter_docs and not payload.get("anexos_feitos"):
         try:
-            n_ok, n_falhas, falhas = _baixa_anexos(spec, dataset, recorte, siglas, job_id, documento_id)
+            n_ok, n_falhas, falhas, n_pendentes = _baixa_anexos(
+                spec, dataset, recorte, siglas, job_id, documento_id)
         except _Cancelado:
             log.info("Job %s cancelado durante os documentos de %s %s", job_id, dataset, rotulo)
             return
@@ -2230,13 +2263,19 @@ def fetch_dataset_mes(self, payload: dict):
         if time.monotonic() - inicio > config.TAREFA_LIMITE_BRANDO_S / 2:
             # os anexos levaram muito tempo: o CSV vai para uma tarefa nova, com o
             # tempo inteiro (senao estouraria o limite no meio)
-            _continua_depois(dict(payload, anexos_feitos=True, falhas_anexos=falhas, n_falhas_anexos=n_falhas),
+            _continua_depois(dict(payload, anexos_feitos=True, falhas_anexos=falhas, n_falhas_anexos=n_falhas,
+                                  n_pendentes_anexos=n_pendentes),
                              job_id, documento_id, "o CSV")
             return
     erro_anexos = (
         f"{n_falhas} documento(s) anexo(s) não baixado(s): " + "; ".join(falhas[:3])
         if n_falhas else None
     )
+    # planilha gravada + anexos faltando: a unidade e SUCCESS (entra no .zip, no
+    # aviso e na cobertura) com o motivo em 'erro'; se alguma falha e passageira,
+    # anexos_pendentes faz a proxima coleta refaze-la. Antes ficava FAILED — e,
+    # com falha definitiva (acesso negado, arquivo grande), FAILED para sempre.
+    anexos_pendentes = (n_pendentes > 0) if n_falhas else None
 
     def _mark(status: DownloadStatus, erro=None):
         with SessionLocal() as s:
@@ -2256,8 +2295,13 @@ def fetch_dataset_mes(self, payload: dict):
             return
 
         if total_rows == 0:
+            if n_pendentes:
+                _mark(DownloadStatus.FAILED, erro_anexos)  # sem planilha: falha visivel, refeita
+                return
             if erro_anexos:
-                _mark(DownloadStatus.FAILED, erro_anexos)
+                with SessionLocal() as s:
+                    _fecha_documento(s, documento_id, job_id, status_download=DownloadStatus.SEM_DADOS,
+                                     erro=erro_anexos)
                 return
             # nao e erro: o orgao simplesmente nao publicou nada no periodo
             _mark(DownloadStatus.SEM_DADOS)
@@ -2281,11 +2325,8 @@ def fetch_dataset_mes(self, payload: dict):
             minio_path=path, tamanho_bytes=size,
             status_download=DownloadStatus.SUCCESS,
             downloaded_at=datetime.now(timezone.utc),
+            erro=erro_anexos, anexos_pendentes=anexos_pendentes,
         )
-        if erro_anexos:
-            # a planilha e gravada, mas a unidade fica como falha (com o motivo)
-            # para os anexos que faltaram serem buscados de novo
-            fechar.update(status_download=DownloadStatus.FAILED, erro=erro_anexos)
         if hash_anterior == digest and caminho_anterior == path:
             # re-coleta (force) com conteudo igual: o arquivo ja esta la
             with SessionLocal() as s:
@@ -2650,10 +2691,21 @@ def requeue_dead_letters(limit: int = 100, pular_documentos: bool = False) -> in
 
 def _filtro_permanentes():
     """Documentos cujo motivo NAO e permanente (vale tentar de novo)."""
-    return or_(
-        Documento.erro.is_(None),
-        and_(*[~Documento.erro.startswith(p) for p in ERROS_PERMANENTES]),
+    return and_(
+        or_(Documento.erro.is_(None), and_(*[~Documento.erro.startswith(p) for p in ERROS_PERMANENTES])),
+        Documento.anexos_pendentes.is_not(False),  # anexos que o site recusa (403, grande demais)
     )
+
+
+def so_anexos_faltando():
+    """Unidade com a planilha gravada (SUCCESS) e anexos que nao vieram: entra na
+    lista de falhas — refazer refaz a unidade; descartar so tira a anotacao (a
+    planilha continua no .zip, no aviso e na cobertura)."""
+    return and_(Documento.status_download == DownloadStatus.SUCCESS, Documento.anexos_pendentes.is_not(None))
+
+
+def falha_permanente(erro, anexos_pendentes=None) -> bool:
+    return bool(erro and erro.startswith(ERROS_PERMANENTES)) or anexos_pendentes is False
 
 
 def fonte_do_documento(url: str, sigla: str) -> str:
@@ -2709,7 +2761,7 @@ def _falhas_selecionadas(session, fonte, motivo, incluir_permanentes):
     q = (
         select(Documento, Secretaria.sigla)
         .join(Secretaria, Secretaria.id == Documento.secretaria_id)
-        .where(Documento.status_download == DownloadStatus.FAILED)
+        .where(or_(Documento.status_download == DownloadStatus.FAILED, so_anexos_faltando()))
     )
     if motivo == "":  # falhas antigas, sem motivo gravado
         q = q.where(Documento.erro.is_(None))
@@ -2760,10 +2812,12 @@ def descartar_falhas(session, fonte=None, motivo=None, so_permanentes=False) -> 
     registro fica, para o crawl nao baixar o mesmo link quebrado todo dia."""
     selecionadas = _falhas_selecionadas(session, fonte, motivo, incluir_permanentes=True)
     if so_permanentes:
-        selecionadas = [(d, s) for d, s in selecionadas
-                        if d.erro and d.erro.startswith(ERROS_PERMANENTES)]
+        selecionadas = [(d, s) for d, s in selecionadas if falha_permanente(d.erro, d.anexos_pendentes)]
     for doc, _s in selecionadas:
-        doc.status_download = DownloadStatus.DESCARTADO
+        if doc.status_download == DownloadStatus.SUCCESS:  # so a anotacao dos anexos: a planilha fica
+            doc.erro, doc.anexos_pendentes = None, None
+        else:
+            doc.status_download = DownloadStatus.DESCARTADO
     session.commit()
     return len(selecionadas)
 
@@ -2867,8 +2921,8 @@ def start_envio_drive(session, pasta_id: str, subpasta: str = "") -> ScrapingJob
 DRIVE_LIMITE_S = 7 * 24 * 3600  # um envio inicial grande leva dias
 
 
-# acks_late=False: a mensagem e confirmada ao comecar. Um envio de horas passava
-# do consumer_timeout (4 h) do RabbitMQ, a mensagem voltava a fila e o envio
+# acks_late=False: a mensagem e confirmada ao comecar. Um envio de dias passava
+# do consumer_timeout do RabbitMQ, a mensagem voltava a fila e o envio
 # recomecava para sempre. Se o worker cair no meio, o reconciliador marca a
 # tarefa como falha (sem atividade) e basta mandar de novo (so envia o que falta).
 @celery.task(bind=True, acks_late=False, soft_time_limit=DRIVE_LIMITE_S, time_limit=DRIVE_LIMITE_S + 120)

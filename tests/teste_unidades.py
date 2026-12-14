@@ -195,7 +195,9 @@ with SessionLocal() as s:
     s.add(CrawledPage(url_hash=tasks._page_key(reservada), url=reservada, job_id=j))
     s.commit()
 ja_baixado = novo_doc(j, minio_path="raw-docs/x.pdf")
-refazendo = novo_doc(j, minio_path="raw-docs/y.csv", erro="1 documento(s) anexo(s) não baixado(s)")
+refazendo = novo_doc(j, minio_path="raw-docs/y.csv", erro="Link quebrado (HTTP 404)")
+com_anexos = novo_doc(j, minio_path="raw-docs/z.csv", erro="1 documento(s) anexo(s) não baixado(s)",
+                      anexos_pendentes=True)
 with SessionLocal() as s:
     routers.cancel_job(j, s)
 with SessionLocal() as s:
@@ -204,6 +206,8 @@ check(job(j).status == JobStatus.CANCELLED and livres == 0, "cancelar libera as 
 check(doc(ja_baixado).status_download == DownloadStatus.SUCCESS
       and doc(refazendo).status_download == DownloadStatus.FAILED,
       "cancelar: ja baixado volta a SUCCESS; o que estava sendo refeito por falha volta a FAILED")
+check(doc(com_anexos).status_download == DownloadStatus.SUCCESS,
+      "cancelar: planilha com anexos pendentes (tem 'erro' mas era SUCCESS) volta a SUCCESS")
 
 # a tarefa ja tinha passado da checagem de cancelamento quando o job foi cancelado
 tasks._job_cancelado, cancelado_real = (lambda jid: False), tasks._job_cancelado
@@ -298,6 +302,18 @@ check(doc(did).status_download == DownloadStatus.FAILED and "interrompida" in (d
 check(any(isinstance(m, dict) and m.get("documento_id") == str(did) for m in mortas),
       "vai para a fila de erros (aqui gravada no banco: broker fora)")
 
+# voltas espacadas (reinicio numa atualizacao, canal fechado pelo RabbitMQ) nao se somam
+with SessionLocal() as s:
+    s.add(TarefaReentrega(task_id="espacada-1", entregas=config.MAX_REENTREGAS,
+                          atualizada_em=datetime.now(timezone.utc) - timedelta(hours=13)))
+    s.add(TarefaReentrega(task_id="seguida-1", entregas=config.MAX_REENTREGAS,
+                          atualizada_em=datetime.now(timezone.utc) - timedelta(hours=2)))
+    s.commit()
+check(tasks._conta_reentrega("espacada-1") == 1 and tasks._conta_reentrega("espacada-1") == 2,
+      "volta 13 h depois da anterior: a contagem recomeca (tarefa saudavel nao vai para a fila de erros)")
+check(tasks._conta_reentrega("seguida-1") == config.MAX_REENTREGAS + 1,
+      "volta 2 h depois da anterior (morreu de novo): soma")
+
 # ---------- 8. tarefa longa: limite de tempo nos anexos continua numa tarefa nova ----------
 estado = {"docs": "estoura", "linhas": [{"a": 1}]}
 
@@ -355,10 +371,13 @@ cont = [p for n, _, p in publicados if n == "fetch_dataset_mes"]
 check(len(cont) == 1 and cont[0]["anexos_feitos"] is True, "anexos demorados: CSV numa tarefa nova")
 publicados.clear()
 estado["docs"] = "estoura"  # a continuacao nao pode voltar aos anexos
-tasks.fetch_dataset_mes.run({**cont[0], "falhas_anexos": ["edital.pdf: HTTP 500"], "n_falhas_anexos": 1})
+# continuacao enfileirada pela versao anterior (sem n_pendentes_anexos): a falha conta como pendente
+antiga = {k: v for k, v in cont[0].items() if k != "n_pendentes_anexos"}
+tasks.fetch_dataset_mes.run({**antiga, "falhas_anexos": ["edital.pdf: HTTP 500"], "n_falhas_anexos": 1})
 d = doc(did)
-check(d.status_download == DownloadStatus.FAILED and d.minio_path and "1 documento(s) anexo(s)" in (d.erro or ""),
-      f"continuacao grava o CSV e mantem a falha dos anexos: {d.erro!r}")
+check(d.status_download == DownloadStatus.SUCCESS and d.minio_path and "1 documento(s) anexo(s)" in (d.erro or "")
+      and d.anexos_pendentes is True,
+      f"continuacao grava o CSV e mantem a falha dos anexos (pendente, refeita depois): {d.erro!r}")
 
 # tempo esgotado montando o CSV: falha com o motivo (nao "varias tentativas")
 jid, did = unidade_dataset()

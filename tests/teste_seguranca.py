@@ -131,5 +131,29 @@ check(usados and usados[-1] == "Authorization: Bearer outro\nX-Api-Key: k-456",
 cli.post("/api/v1/coletas/testar", json=novo, headers={"Origin": "http://localhost:8000"})
 check(usados[-1] == "Authorization: Bearer outro", "testar sem fonte: a linha mascarada nao e enviada ao site")
 
+# outro site + mascara: a chave guardada nao vai junto (nem no Testar, nem ao salvar)
+n_usados = len(usados)
+outro = {**novo, "url": "https://198.51.100.7/coleta?p={page}"}
+r = cli.post(f"/api/v1/coletas/testar?fonte={sec_id}", json=outro, headers={"Origin": "http://localhost:8000"})
+check(r.status_code == 400 and len(usados) == n_usados and "198.51.100.7" in r.json()["detail"],
+      f"testar com outro site e a mascara: recusado sem ir ao site ({r.status_code})")
+r = cli.put(f"/api/v1/coletas/{sec_id}", json=outro, headers={"Origin": "http://localhost:8000"})
+with SessionLocal() as s:
+    guardado = s.get(Secretaria, sec_id).coleta
+check(r.status_code == 400 and guardado["url"].startswith("https://203.0.113.10/"),
+      f"salvar com outro site e a mascara: recusado, a fonte fica como estava ({r.status_code})")
+outro["cabecalhos"] = "Authorization: Bearer digitado-de-novo"
+r = cli.put(f"/api/v1/coletas/{sec_id}", json=outro, headers={"Origin": "http://localhost:8000"})
+with SessionLocal() as s:
+    guardado = s.get(Secretaria, sec_id).coleta
+check(r.status_code == 200 and guardado["cabecalhos"] == "Authorization: Bearer digitado-de-novo",
+      f"outro site com os valores digitados de novo: aceito ({r.status_code})")
+mesmo = {**outro, "cabecalhos": f"Authorization: {coleta.MASCARA}", "url": "https://198.51.100.7/outra?p={page}"}
+r = cli.put(f"/api/v1/coletas/{sec_id}", json=mesmo, headers={"Origin": "http://localhost:8000"})
+with SessionLocal() as s:
+    guardado = s.get(Secretaria, sec_id).coleta
+check(r.status_code == 200 and guardado["cabecalhos"] == "Authorization: Bearer digitado-de-novo",
+      f"mesmo site, outro caminho: a mascara recebe o valor guardado ({r.status_code})")
+
 print("\nRESULTADO:", "tudo OK" if falhas == 0 else f"{falhas} falha(s)")
 raise SystemExit(1 if falhas else 0)

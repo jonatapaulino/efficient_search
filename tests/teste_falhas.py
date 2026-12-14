@@ -124,6 +124,43 @@ with SessionLocal() as s:
 check(r2["refeitos"] == 3 and st2 == JobStatus.COMPLETED,
       f"itens fechados por tentativa antiga: a tarefa nova conclui ({st2.value})")
 
+# ---------- planilha gravada com anexos faltando: entra na lista sem perder a planilha ----------
+with SessionLocal() as s:
+    s.query(Documento).update({"status_download": DownloadStatus.DESCARTADO}, synchronize_session=False)
+    anexos = {}
+    for url, pend, erro in (
+        ("transparencia://pncp_contratos/2024/SEDUC", True,
+         "2 documento(s) anexo(s) não baixado(s): edital.pdf: o site respondeu HTTP 503; ata.pdf: HTTP 500"),
+        ("transparencia://pncp_contratos/2023/SEDUC", False,
+         "1 documento(s) anexo(s) não baixado(s): termo.pdf: o site respondeu HTTP 403"),
+    ):
+        d = Documento(secretaria_id=transp.id, job_id=job.id, url_origem=url, status_download=DownloadStatus.SUCCESS,
+                      minio_path=f"SEDUC/pncp_contratos/{url[-10:-6]}.csv", erro=erro, anexos_pendentes=pend)
+        s.add(d); s.flush(); anexos[pend] = d.id
+    s.commit()
+with SessionLocal() as s:
+    lista = routers.listar_falhas(s)
+    res = routers.resumo_painel(s)
+check(lista["total"] == 2 and lista["permanentes"] == 1 and lista["refaziveis"] == 1 and res["falhas"]["total"] == 2,
+      f"anexos faltando aparecem na lista e no card (403 = permanente): {lista['total']}/{lista['permanentes']}")
+enviados.clear()
+with SessionLocal() as s:
+    r3 = routers.refazer(routers.FalhasAcao(), s)
+with SessionLocal() as s:
+    d_pend, d_def = s.get(Documento, anexos[True]), s.get(Documento, anexos[False])
+check(r3["refeitos"] == 1 and [n for n, _ in enviados] == ["app.tasks.fetch_dataset_mes"]
+      and d_pend.status_download == DownloadStatus.PENDING and d_def.status_download == DownloadStatus.SUCCESS,
+      "refazer: refaz a unidade com falha passageira; a so com falha definitiva fica")
+with SessionLocal() as s:
+    n = routers.descartar(routers.FalhasAcao(so_permanentes=True), s)["descartadas"]
+with SessionLocal() as s:
+    d_def = s.get(Documento, anexos[False])
+check(n == 1 and d_def.status_download == DownloadStatus.SUCCESS and d_def.erro is None
+      and d_def.anexos_pendentes is None and d_def.minio_path,
+      "descartar: so tira a anotacao — a planilha continua SUCCESS (no .zip, no aviso, na cobertura)")
+with SessionLocal() as s:
+    check(routers.listar_falhas(s)["total"] == 0, "depois de descartar, sai da lista")
+
 # ---------- versao nova ----------
 routers._CACHE_CURTO.clear()
 routers._ultima_versao = lambda: {"ultima": "9.0.0", "url": "https://x/releases/v9.0.0", "publicada_em": None}

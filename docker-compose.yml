@@ -15,8 +15,11 @@ services:
     environment:
       RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-scraper}
       RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:-scraper}
-      # tarefas longas (PNCP com muitos anexos) passam de 30 min -> 4h
-      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "-rabbit consumer_timeout 14400000"
+      # mensagem entregue e nao confirmada: tarefas longas (PNCP com muitos anexos)
+      # passam de 30 min. 12 h cobre a pior espera no worker (o envio ao Drive
+      # confirma ao comecar e o worker reserva outra mensagem que espera ate um
+      # processo vagar, ~4 h) + a execucao (~4 h) + uma nova tentativa agendada (1 h)
+      RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "-rabbit consumer_timeout 43200000"
     healthcheck:
       test: rabbitmq-diagnostics -q ping
       interval: 10s

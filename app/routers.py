@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi_pagination import Page
 from fastapi_pagination.ext.sqlalchemy import paginate
 from pydantic import BaseModel
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
@@ -39,9 +39,9 @@ from app.schemas import (
     SecretariaUpdate,
 )
 from app.tasks import (
-    ERROS_PERMANENTES, avancar_fila, celula_segura, descartar_falhas, descartar_paginas_fila_erros,
+    avancar_fila, celula_segura, descartar_falhas, descartar_paginas_fila_erros,
     desconectar_drive, drive_conectado, pasta_drive_do_link, salvar_conexao_drive, start_envio_drive,
-    fonte_do_documento, marcar_como_avisados, refazer_falhas,
+    falha_permanente, fonte_do_documento, marcar_como_avisados, refazer_falhas, so_anexos_faltando,
     requeue_dead_letters, start_coleta_job, start_dataset_job, start_job_for_secretaria,
 )
 
@@ -175,15 +175,18 @@ def _cancela_job(s: Session, job_id: uuid.UUID):
     # antes eram apagados e o historico do arquivo ja baixado se perdia. Os que
     # estavam sendo refeitos por uma falha (tem o motivo gravado) voltam a FAILED,
     # para a falha continuar visivel e ser refeita depois.
+    # (planilha gravada com anexos faltando tem 'erro' mas era SUCCESS: anexos_pendentes
+    # nao nulo distingue)
     restaurados = 0
-    for tinha_falha, volta_a in ((False, DownloadStatus.SUCCESS), (True, DownloadStatus.FAILED)):
+    era_sucesso = Documento.erro.is_(None) | Documento.anexos_pendentes.is_not(None)
+    for volta_a, cond in ((DownloadStatus.SUCCESS, era_sucesso), (DownloadStatus.FAILED, ~era_sucesso)):
         restaurados += s.execute(
             update(Documento)
             .where(
                 Documento.job_id == job_id,
                 Documento.status_download == DownloadStatus.PENDING,
                 Documento.minio_path.is_not(None),
-                Documento.erro.is_not(None) if tinha_falha else Documento.erro.is_(None),
+                cond,
             )
             .values(status_download=volta_a)
         ).rowcount
@@ -490,8 +493,9 @@ def resumo_painel(s: Session = Depends(get_session)):
         },
         "guardado": guardado,
         "ultimas_24h": {"baixados": ok_24h, "falhas": falhas_24h},
-        "falhas": {
-            "total": docs.get(DownloadStatus.FAILED, 0),
+        "falhas": {  # mesma conta da lista de falhas (planilhas com anexos faltando entram)
+            "total": docs.get(DownloadStatus.FAILED, 0)
+            + s.execute(select(func.count(Documento.id)).where(so_anexos_faltando())).scalar_one(),
             "na_fila_de_erros": filas.get(config.Q_DEAD, -1),
         },
         "sem_dados": docs.get(DownloadStatus.SEM_DADOS, 0),
@@ -571,12 +575,28 @@ def update_secretaria(sec_id: uuid.UUID, req: SecretariaUpdate, s: Session = Dep
     return sec
 
 
+def _site(url: str) -> str:
+    from urllib.parse import urlsplit
+
+    try:
+        return (urlsplit((url or "").replace("{page}", "1")).hostname or "").rstrip(".").lower()
+    except ValueError:
+        return ""
+
+
 def _com_cabecalhos_guardados(cfg: coleta.ColetaConfig, sec: Optional[Secretaria]) -> coleta.ColetaConfig:
     """O painel recebe os cabecalhos mascarados: o que volta com a mascara
-    recebe o valor guardado na fonte (mesmo nome de cabecalho)."""
-    guardado = (sec.coleta or {}).get("cabecalhos", "") if sec is not None else ""
+    recebe o valor guardado na fonte (mesmo nome de cabecalho) — so se o
+    endereco continua no mesmo site. Trocar o site e mandar a mascara entregaria
+    a chave guardada a um servidor qualquer (no "Testar", na hora)."""
+    dados = (sec.coleta or {}) if sec is not None else {}
+    guardado = dados.get("cabecalhos", "")
     if coleta.MASCARA not in cfg.cabecalhos:
         return cfg
+    antes = _site(dados.get("url") or (sec.url_base if sec is not None else ""))
+    if guardado.strip() and _site(cfg.url) != antes:
+        raise HTTPException(400, f"O endereço mudou de site ({antes or '?'} → {_site(cfg.url) or '?'}): "
+                                 "digite de novo os valores dos cabeçalhos — os guardados só valem para o site antigo")
     try:
         return coleta.ColetaConfig(**{**cfg.model_dump(),
                                       "cabecalhos": coleta.restaura_cabecalhos(cfg.cabecalhos, guardado)})
@@ -706,19 +726,20 @@ def _nome_fonte(chave: str) -> str:
 def listar_falhas(s: Session = Depends(get_session)):
     """Falhas agrupadas por fonte e motivo, com as mais recentes como exemplo."""
     rows = s.execute(
-        select(Documento.url_origem, Documento.erro, Documento.created_at, Secretaria.sigla)
+        select(Documento.url_origem, Documento.erro, Documento.created_at, Secretaria.sigla,
+               Documento.anexos_pendentes)
         .join(Secretaria, Secretaria.id == Documento.secretaria_id)
-        .where(Documento.status_download == DownloadStatus.FAILED)
+        .where(or_(Documento.status_download == DownloadStatus.FAILED, so_anexos_faltando()))
         .order_by(Documento.created_at.desc())
     ).all()
     grupos: dict = {}
-    for url, erro, quando, sigla in rows:
+    for url, erro, quando, sigla, pendentes in rows:
         fonte = fonte_do_documento(url, sigla)
         motivo = (erro or "")[:90]
         g = grupos.setdefault((fonte, motivo), {
             "fonte": fonte, "fonte_nome": _nome_fonte(fonte),
             "motivo": motivo, "motivo_texto": erro or SEM_MOTIVO,
-            "permanente": bool(erro and erro.startswith(ERROS_PERMANENTES)),
+            "permanente": falha_permanente(erro, pendentes),
             "quantidade": 0, "exemplos": [],
         })
         g["quantidade"] += 1
