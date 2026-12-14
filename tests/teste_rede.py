@@ -246,6 +246,31 @@ finally:
     http_client.new_client = new_client_original
 check(isinstance(e, rede.DestinoBloqueado) and pedidos == [], "render: destino interno nem chega ao Browserless")
 
+# erro do Browserless nao leva o token do servico para o log/motivo da falha
+token_original, config.BROWSERLESS_TOKEN = config.BROWSERLESS_TOKEN, "s3gr3d0-do-chrome"
+
+
+def falha_500(req):
+    return httpx.Response(500, text="erro interno")
+
+
+def sem_conexao(req):
+    raise httpx.ConnectError(f"falhou ao conectar em {req.url}", request=req)
+
+
+try:
+    for handler, tipo in ((falha_500, httpx.HTTPStatusError), (sem_conexao, httpx.ConnectError)):
+        http_client.new_client = lambda h=handler, **kw: httpx.Client(transport=httpx.MockTransport(h))
+        e = erro_de(lambda: http_client.render("https://portal.exemplo.invalid/"))
+        tudo = f"{e} {e!r} {e.request.url} {e.__cause__} {e.__context__ if not e.__suppress_context__ else ''}"
+        check(isinstance(e, tipo) and "s3gr3d0" not in tudo and "token=***" in str(e.request.url),
+              f"render: {tipo.__name__} sem o token do Chrome na mensagem nem na URL: {e}")
+    check(http_client.sem_token("x http://b:3000/content?token=abc&y=1 s3gr3d0-do-chrome")
+          == "x http://b:3000/content?token=***&y=1 ***", "sem_token: tira o parametro e o valor solto")
+finally:
+    http_client.new_client = new_client_original
+    config.BROWSERLESS_TOKEN = token_original
+
 # ---------- 8. download de documento: destino bloqueado / arquivo grande = falha com motivo ----------
 import io  # noqa: E402
 import uuid  # noqa: E402
