@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, unquote, urldefrag, urljoin, urlparse, urlunp
 
 import httpx
 import pika
+import regex
 from bs4 import BeautifulSoup
 from celery import Task
 from celery.exceptions import SoftTimeLimitExceeded
@@ -608,13 +609,27 @@ def extract_links(
     return docs, pages
 
 
+FILTRO_TIMEOUT_S = 0.5
+_FILTROS_LENTOS: set[str] = set()
+
+
 def _pdf_allow(url: str, filtro: str | None = None) -> bool:
     """Whitelist do crawl. `filtro` e o da fonte (None = padrao global
-    CRAWL_PDF_ALLOW, so material financeiro; "" = baixa tudo)."""
+    CRAWL_PDF_ALLOW, so material financeiro; "" = baixa tudo). Expressao
+    escrita no painel + URL tirada de pagina de terceiros: com o modulo `re`,
+    uma repeticao aninhada travava o worker por horas; aqui cada conferencia
+    tem tempo maximo (passou = o link nao entra, com aviso no log)."""
     allow = config.CRAWL_PDF_ALLOW if filtro is None else filtro
     if not allow:
         return True
-    return re.search(allow, unquote(url), re.IGNORECASE) is not None
+    try:
+        return regex.search(allow, unquote(url), regex.IGNORECASE, timeout=FILTRO_TIMEOUT_S) is not None
+    except TimeoutError:
+        if allow not in _FILTROS_LENTOS:
+            _FILTROS_LENTOS.add(allow)
+            log.warning("Filtro de PDFs %r demorou mais de %.1f s num link e foi ignorado para ele — "
+                        "simplifique a expressao (repeticao aninhada?)", allow, FILTRO_TIMEOUT_S)
+        return False
 
 
 def _filename_from_url(url: str) -> str:
@@ -660,6 +675,13 @@ def _minio_path(sigla: str, url: str) -> str:
         tag = hashlib.sha256(url.encode()).hexdigest()[:8]
         filename = f"{stem}__{tag}{ext or '.pdf'}"
     return f"{config.MINIO_BUCKET}/{sigla.lower()}/{year}/{filename}"
+
+
+def _caminho_com_versao(path: str, digest: str) -> str:
+    """'b/sigla/2024/edital__1a2b3c4d.pdf' -> '...edital__1a2b3c4d__v<8 do sha>.pdf':
+    conteudo novo de um arquivo que outro documento ainda usa."""
+    base, ext = os.path.splitext(path)
+    return f"{base}__v{digest[:8]}{ext}"
 
 
 def _minio_path_antigo(sigla: str, url: str) -> str:
@@ -1351,7 +1373,7 @@ def download_document(self, payload: dict):
             if doc.minio_path and (doc.hash_sha256 or doc.minio_path == _minio_path(sigla, url))
             else None
         )
-        tam_anterior, baixado_em = doc.tamanho_bytes, doc.downloaded_at
+        tam_anterior, baixado_em, hash_anterior = doc.tamanho_bytes, doc.downloaded_at, doc.hash_sha256
     _batimento(documento_id=documento_id, intervalo_s=0)  # comecou: nao e orfao
 
     # ---- atalhos: nao baixa de novo o que ja esta guardado ----
@@ -1419,6 +1441,10 @@ def download_document(self, payload: dict):
             if dupe and dupe.secretaria_id == doc_secretaria_id:
                 _fecha_documento(
                     s, documento_id, job_id,
+                    # o conteudo agora e o do outro: o hash antigo (se o arquivo
+                    # mudou) nao descreve mais este documento — senao um documento
+                    # futuro com o conteudo antigo seria apontado para o arquivo errado
+                    hash_sha256=None,
                     magic_byte_valido=True,
                     minio_path=dupe.minio_path,
                     tamanho_bytes=size,
@@ -1427,12 +1453,21 @@ def download_document(self, payload: dict):
                 )
                 log.info("Binario duplicado de %s — reusa %s", url, dupe.minio_path)
                 return
+            # o arquivo mudou e outro documento (copia identica deduplicada) usa o
+            # arquivo deste: o conteudo novo vai para um caminho proprio — antes ele
+            # sobrescrevia o arquivo e o outro documento passava a mostrar este
+            compartilhado = caminho_proprio is not None and hash_anterior != digest and s.execute(
+                select(Documento.id).where(Documento.minio_path == caminho_proprio, Documento.id != documento_id)
+                .limit(1)
+            ).first() is not None
         # Mesmo binario ja existe em OUTRA fonte: grava copia propria na pasta
         # desta fonte (senao a pasta dela fica sem o arquivo). hash_sha256 e
         # UNIQUE global, entao a copia fica sem hash (o dono do hash e o outro).
         guarda_hash = dupe is None
 
         path = caminho_proprio or _minio_path(sigla, url)
+        if compartilhado:
+            path = _caminho_com_versao(caminho_proprio, digest)
 
         _publica_arquivo(tmp, path, size, _TIPOS.get(os.path.splitext(path)[1].lower(), "application/pdf"))
 
@@ -1461,7 +1496,7 @@ def download_document(self, payload: dict):
                 if dupe.secretaria_id != doc_secretaria_id:
                     # vencedor e de outra fonte: mantem a copia propria, sem hash
                     _fecha_documento(
-                        s, documento_id, job_id,
+                        s, documento_id, job_id, hash_sha256=None,
                         minio_path=path, tamanho_bytes=size, magic_byte_valido=True,
                         status_download=DownloadStatus.SUCCESS,
                         downloaded_at=datetime.now(timezone.utc),
@@ -1470,6 +1505,7 @@ def download_document(self, payload: dict):
                     return
                 _fecha_documento(
                     s, documento_id, job_id,
+                    hash_sha256=None,
                     magic_byte_valido=True,
                     minio_path=dupe.minio_path,
                     tamanho_bytes=size,
