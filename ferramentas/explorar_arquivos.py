@@ -53,8 +53,37 @@ def resumo(pasta: str) -> tuple[int, int]:
 
 
 def dentro_da_raiz(rel: str) -> str | None:
+    """Caminho real dentro da pasta, ou None. Pastas/arquivos ocultos ('.drive',
+    '.parcial-...') ficam de fora tambem por caminho direto — antes so sumiam
+    da listagem, e /.drive/rclone.conf era servido."""
+    if any(p.startswith(".") for p in rel.replace("\\", "/").split("/") if p):
+        return None
     p = os.path.realpath(os.path.join(RAIZ, rel))
-    return p if p == RAIZ or p.startswith(RAIZ + os.sep) else None
+    if not (p == RAIZ or p.startswith(RAIZ + os.sep)):
+        return None
+    if any(s.startswith(".") for s in os.path.relpath(p, RAIZ).split(os.sep) if s not in ("", ".")):
+        return None  # chegou num oculto por um link
+    return p
+
+
+# So pelo proprio computador (tunel SSH): um site malicioso que aponte o nome
+# dele para 127.0.0.1 (DNS rebinding) chega aqui com outro Host e e recusado.
+_HOSTS = {"localhost", "127.0.0.1", "[::1]"}
+
+
+def host_permitido(host: str) -> bool:
+    h = (host or "").strip().lower()
+    if h.startswith("["):
+        h = h.split("]", 1)[0] + "]"
+    elif ":" in h:
+        h = h.rsplit(":", 1)[0]
+    return h in _HOSTS
+
+
+# Abertos no navegador; o resto (HTML, SVG, XML...) so como download: uma pagina
+# raspada aberta aqui rodaria script com acesso a todos os arquivos
+_ABRE_NO_NAVEGADOR = {"application/pdf", "image/png", "image/jpeg", "image/gif", "image/webp",
+                      "text/plain", "text/csv", "application/json"}
 
 
 CSS = """
@@ -76,6 +105,8 @@ class Explorador(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if not host_permitido(self.headers.get("Host", "")):
+            return self._texto(403, f"Abra pelo endereço http://localhost:{PORTA}")
         url = urllib.parse.urlparse(self.path)
         rel = urllib.parse.unquote(url.path).lstrip("/")
         alvo = dentro_da_raiz(rel)
@@ -85,6 +116,10 @@ class Explorador(BaseHTTPRequestHandler):
             return self._arquivo(alvo, "baixar" in urllib.parse.parse_qs(url.query))
         ordem = (urllib.parse.parse_qs(url.query).get("ordem") or ["data"])[0]
         return self._pasta(alvo, rel, ordem if ordem in ("data", "nome", "tamanho") else "data")
+
+    def end_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        super().end_headers()
 
     def _texto(self, cod, msg):
         corpo = msg.encode()
@@ -105,7 +140,7 @@ class Explorador(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", tipo)
         self.send_header("Content-Length", str(os.path.getsize(caminho)))
-        disp = "attachment" if baixar else "inline"
+        disp = "attachment" if baixar or tipo not in _ABRE_NO_NAVEGADOR else "inline"
         self.send_header("Content-Disposition", f"{disp}; filename*=UTF-8''{urllib.parse.quote(nome)}")
         self.end_headers()
         with f:
@@ -170,6 +205,8 @@ class Explorador(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(dados)))
+        # a listagem nao tem script nenhum: um nome de arquivo malicioso nao roda nada
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'")
         self.end_headers()
         self.wfile.write(dados)
 
