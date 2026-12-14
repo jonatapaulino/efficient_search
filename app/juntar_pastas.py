@@ -14,6 +14,8 @@ relatorio de conflitos. Destino identico = so remove a copia antiga.
 Uso (com o sistema no ar):
   docker compose exec worker-download python -m app.juntar_pastas            # simula
   docker compose exec worker-download python -m app.juntar_pastas --aplicar  # executa
+Com APP_UID/APP_GID no .env, rode como esse usuario (exec -u <uid>:<gid>):
+senao as pastas criadas aqui ficam do root e o sistema nao grava nelas.
 """
 import argparse
 import hashlib
