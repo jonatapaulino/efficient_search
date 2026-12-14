@@ -55,11 +55,33 @@ def seed_fontes_virtuais() -> None:
         s.commit()
 
 
+def avisos_de_credenciais(env=None) -> list[str]:
+    """Senhas padrao ('scraper') e Flower sem senha — o sistema funciona, mas
+    qualquer processo/pessoa com acesso as portas entra. Vai para o log na subida."""
+    import os
+
+    env = os.environ if env is None else env
+    avisos = [
+        f"{nome} esta com o valor padrao 'scraper' — troque no .env ({dica})"
+        for nome, dica in (
+            ("RABBITMQ_PASS", "e no RabbitMQ: rabbitmqctl change_password"),
+            ("POSTGRES_PASSWORD", "e no banco: ALTER USER ... PASSWORD"),
+            ("BROWSERLESS_TOKEN", "basta reiniciar"),
+        )
+        if (env.get(nome) or "scraper") == "scraper"
+    ]
+    if not (env.get("FLOWER_BASIC_AUTH") or "").strip():
+        avisos.append("Flower (monitor das filas) sem senha — defina FLOWER_BASIC_AUTH=usuario:senha no .env")
+    return avisos
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
     seed_secretarias()
     seed_fontes_virtuais()
+    for aviso in avisos_de_credenciais():
+        log.warning("Seguranca: %s", aviso)
     try:
         conn = broker._connect()
         broker.declare_topology(conn.channel())

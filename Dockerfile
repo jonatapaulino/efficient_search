@@ -19,4 +19,6 @@ RUN pip install -r requirements.txt
 
 COPY app ./app
 
+# Roda o comando do servico; com APP_UID no .env, sem root (ver app/entrada.py)
+ENTRYPOINT ["python", "-m", "app.entrada"]
 CMD ["python", "-m", "app.main"]
