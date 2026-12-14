@@ -773,7 +773,11 @@ def pncp_contratos_docs(recorte: dict, siglas: list | None):
                 if _pncp_fora_do_ar(e):
                     falhas_seguidas += 1
                 log.warning("pncp-api arquivos falhou p/ %s: %s", ref, e)
-                yield {"falha": f"PNCP compra {rotulo}: lista de anexos indisponivel ({comum._descricao(e)})"[:300]}
+                # 4xx ou lista fora do formato: repetir na proxima coleta nao adianta
+                definitiva = isinstance(e, httpx.HTTPStatusError) or (
+                    isinstance(e, RespostaInvalida) and not isinstance(e, PaginaDeErro))
+                yield {"falha": f"PNCP compra {rotulo}: lista de anexos indisponivel ({comum._descricao(e)})"[:300],
+                       "definitiva": definitiva}
                 continue
             falhas_seguidas = 0
             sub_antigo = re.sub(
@@ -787,7 +791,8 @@ def pncp_contratos_docs(recorte: dict, siglas: list | None):
             for a in arquivos:
                 seq = a.get("sequencialDocumento") if isinstance(a, dict) else None
                 if seq in (None, ""):
-                    yield {"falha": f"PNCP compra {rotulo}: anexo sem sequencialDocumento na lista"}
+                    yield {"falha": f"PNCP compra {rotulo}: anexo sem sequencialDocumento na lista",
+                           "definitiva": True}
                     continue
                 titulo = a.get("titulo") or f"arquivo_{seq}"
                 item = {

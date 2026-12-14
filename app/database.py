@@ -31,7 +31,7 @@ _ADDITIVE_COLUMNS = {
     ],
     "documento": [("downloaded_at", "TIMESTAMP WITH TIME ZONE"), ("erro", "TEXT"),
                   ("notificado_em", "TIMESTAMP WITH TIME ZONE"),
-                  ("atividade_em", "TIMESTAMP WITH TIME ZONE")],
+                  ("atividade_em", "TIMESTAMP WITH TIME ZONE"), ("anexos_pendentes", "BOOLEAN")],
     "job_pending": [("atividade_em", "TIMESTAMP WITH TIME ZONE DEFAULT now()")],
 }
 

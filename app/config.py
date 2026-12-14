@@ -108,9 +108,10 @@ JOB_STALL_HOURS = _int("JOB_STALL_HOURS", 24)
 ORPHAN_MAX_HOURS = _int("ORPHAN_MAX_HOURS", 72)
 RECONCILE_CRON = os.getenv("RECONCILE_CRON", "*/30 * * * *")
 
-# Tempo maximo de uma tarefa. Abaixo das 4 h do consumer_timeout do RabbitMQ
-# (docker-compose): passando dele, o RabbitMQ devolvia a mensagem a fila e a
-# tarefa recomecava do zero, para sempre. Brando: a tarefa fecha o que faz
+# Tempo maximo de uma tarefa. Bem abaixo das 12 h do consumer_timeout do
+# RabbitMQ (docker-compose): a mensagem pode esperar no worker por um processo
+# livre antes de rodar, e passando do consumer_timeout o RabbitMQ devolvia a
+# mensagem a fila e a tarefa recomecava do zero, para sempre. Brando: a tarefa fecha o que faz
 # (ou continua numa tarefa nova); rigido: o processo e encerrado.
 TAREFA_LIMITE_BRANDO_S = _int("TAREFA_LIMITE_BRANDO_S", 3 * 3600 + 30 * 60)
 TAREFA_LIMITE_S = _int("TAREFA_LIMITE_S", 3 * 3600 + 50 * 60)

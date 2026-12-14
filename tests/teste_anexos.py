@@ -173,9 +173,9 @@ pl = {"dataset": DS, "job_id": str(jid), "documento_id": str(did), "recorte": {"
 tasks.fetch_dataset_mes.run(dict(pl))
 with SessionLocal() as s:
     d, p = s.get(Documento, did), s.get(JobPending, jid).pending
-check(d.status_download == DownloadStatus.FAILED and "2 documento(s) anexo(s)" in (d.erro or "")
-      and "lista de anexos" in d.erro and d.minio_path and p == 0,
-      f"planilha gravada, unidade FAILED com o motivo dos anexos: {d.erro!r}")
+check(d.status_download == DownloadStatus.SUCCESS and "2 documento(s) anexo(s)" in (d.erro or "")
+      and "lista de anexos" in d.erro and d.minio_path and p == 0 and d.anexos_pendentes is True,
+      f"planilha gravada: unidade SUCCESS (entra no zip e no aviso), motivo dos anexos e pendencia marcada: {d.erro!r}")
 check(existe(f"{pasta('proc-5')}/50-Ok.pdf"), "o anexo bom foi gravado")
 
 # refazer (o site voltou): baixa so o que faltou e a unidade fecha como sucesso
@@ -191,7 +191,19 @@ tasks.fetch_dataset_mes.run(dict(pl))
 with SessionLocal() as s:
     d = s.get(Documento, did)
 check(d.status_download == DownloadStatus.SUCCESS and d.erro is None and existe(f"{pasta('proc-5')}/51-Erro.pdf")
-      and "/pdf2" not in chamadas, "refazer: baixa so o que faltou e fecha como sucesso")
+      and "/pdf2" not in chamadas and d.anexos_pendentes is None,
+      "refazer: baixa so o que faltou e fecha como sucesso, sem pendencia")
+
+# so falha definitiva (acesso negado): SUCCESS com o motivo, sem pendencia (refazer nao adianta)
+estado["docs"] = [anexo("/pdf2", "60-Ok", sub="proc-6"), anexo("/proibido", "61-Proibido", sub="proc-6"),
+                  {"falha": "PNCP compra 2/2025: anexo sem sequencialDocumento na lista", "definitiva": True}]
+jid6, did6 = unidade()
+tasks.fetch_dataset_mes.run({**pl, "job_id": str(jid6), "documento_id": str(did6)})
+with SessionLocal() as s:
+    d = s.get(Documento, did6)
+check(d.status_download == DownloadStatus.SUCCESS and d.anexos_pendentes is False
+      and "HTTP 403" in (d.erro or "") and "sequencialDocumento" in d.erro,
+      f"so falhas definitivas (403, lista sem sequencial): SUCCESS com o motivo e sem pendencia: {d.erro!r}")
 
 # ---------- 6. "sem dados" recente e refeito sem 'recoletar' (A2) ----------
 hoje = datetime(2026, 12, 14, tzinfo=timezone.utc)
@@ -245,6 +257,19 @@ with SessionLocal() as s:  # as tarefas anteriores terminam sem dados
               .values(status_download=DownloadStatus.SEM_DADOS))
     s.commit()
 check(roda_dataset(True) == sorted([recente["ano"], antigo["ano"]]), "com recoletar: refaz os dois")
+with SessionLocal() as s:  # planilhas gravadas; o mes antigo ficou com anexos pendentes
+    for rec, pend in ((recente, None), (antigo, True)):
+        s.execute(update(Documento).where(Documento.url_origem == transparencia.synthetic_url("mensal_t", rec, "SESPA"))
+                  .values(status_download=DownloadStatus.SUCCESS, anexos_pendentes=pend,
+                          erro="1 documento(s) anexo(s) não baixado(s): x" if pend else None))
+    s.commit()
+check(roda_dataset(False) == [antigo["ano"]],
+      "sem recoletar: refaz a unidade SUCCESS com anexos pendentes (e nao a completa)")
+with SessionLocal() as s:
+    s.execute(update(Documento).where(Documento.url_origem.like("transparencia://mensal_t/%"))
+              .values(status_download=DownloadStatus.SUCCESS, anexos_pendentes=False))
+    s.commit()
+check(roda_dataset(False) == [], "anexos com falha so definitiva (pendentes=False): nao refaz sozinho")
 
 print("\nRESULTADO:", "tudo OK" if falhas == 0 else f"{falhas} falha(s)")
 raise SystemExit(1 if falhas else 0)
