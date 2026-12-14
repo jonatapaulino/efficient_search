@@ -310,6 +310,10 @@ input:focus, select:focus { outline: none; border-color: var(--accent); }
 .col-linha { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .col-linha .grow { flex: 1 1 18rem; min-width: 12rem; }
 .col-form textarea { width: 100%; box-sizing: border-box; font-family: inherit; }
+.col-campo { display: block; margin-top: 8px; }
+.col-campo textarea { display: block; margin-top: 4px; }
+#col-catalogo { max-width: 100%; }
+#col-catalogo-info { border-left: 3px solid var(--accent, currentColor); padding: 6px 10px; }
 .prev-wrap { overflow: auto; max-height: 20rem; margin-top: 8px; }
 .prev-wrap table { font-size: 12px; }
 .prev-wrap th, .prev-wrap td { white-space: nowrap; max-width: 22rem; overflow: hidden; text-overflow: ellipsis; }

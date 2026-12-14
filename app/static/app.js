@@ -481,18 +481,50 @@ function colConfig() {
     pagina_inicial: Number.isNaN(parseInt($("col-ini").value, 10)) ? 1 : parseInt($("col-ini").value, 10),
     renderizar: modo === "tabela_html" && $("col-render").checked,
     cabecalhos: $("col-cab").value.trim(),
+    passo: parseInt($("col-passo").value, 10) || 0,
+    corpo: $("col-corpo").value.trim(),
+    variaveis: $("col-variaveis").value.trim(),
+    filtro: $("col-filtro").value.trim(),
+    linha_cabecalho: modo === "planilha" ? parseInt($("col-cabecalho-linha").value, 10) || 1 : 1,
   };
 }
 
+const COL_CAMINHO = {
+  json: "onde estão os dados (opcional) — ex.: dados.itens · vazio = acha sozinho",
+  arquivos: "onde está a lista (opcional) — ex.: dados.itens · vazio = acha sozinho",
+  tabela_html: "tabela (opcional) — seletor CSS, ex.: table.lista · vazio = a maior tabela da página",
+  planilha: "aba da planilha ou arquivo dentro do .zip (opcional) — ex.: Resultados · IFDM* = todas que começam assim",
+  arquivo: "(não se aplica: o arquivo é guardado como veio)",
+};
+
 function colAjustaModo() {
-  const html = $("col-modo").value === "tabela_html";
-  $("col-render-label").hidden = !html;
-  $("col-caminho").placeholder = html
-    ? "tabela (opcional) — seletor CSS, ex.: table.lista · vazio = a maior tabela da página"
-    : "onde estão os dados (opcional) — ex.: dados.itens · vazio = acha sozinho";
+  const modo = $("col-modo").value;
+  $("col-render-label").hidden = modo !== "tabela_html";
+  $("col-cabecalho-label").hidden = modo !== "planilha";
+  $("col-caminho").placeholder = COL_CAMINHO[modo] || COL_CAMINHO.json;
+  $("col-caminho").disabled = modo === "arquivo";
 }
 $("col-modo").addEventListener("change", colAjustaModo);
 colAjustaModo();
+
+// Preenche o formulario com uma configuracao (fonte em edicao ou base do catalogo)
+function colPreenche(c) {
+  $("col-modo").value = c.modo;
+  $("col-url").value = c.url;
+  $("col-caminho").value = c.caminho || "";
+  $("col-max").value = c.max_paginas ?? 1;
+  $("col-ini").value = c.pagina_inicial ?? 1;
+  $("col-render").checked = !!c.renderizar;
+  $("col-cab").value = c.cabecalhos || "";
+  $("col-passo").value = c.passo || 0;
+  $("col-corpo").value = c.corpo || "";
+  $("col-variaveis").value = c.variaveis || "";
+  $("col-filtro").value = c.filtro || "";
+  $("col-cabecalho-linha").value = c.linha_cabecalho || 1;
+  // o que esta preenchido no "avancado" nao pode ficar escondido
+  $("col-avancado").open = !!(c.cabecalhos || c.corpo || c.variaveis || c.filtro);
+  colAjustaModo();
+}
 
 function colLimpa() {
   colEditandoId = null;
@@ -501,9 +533,57 @@ function colLimpa() {
   $("col-cancelar-edicao").hidden = true;
   $("col-estado").textContent = "";
   $("col-preview").innerHTML = "";
+  $("col-catalogo-info").hidden = true;
+  $("col-avancado").open = false;
   colAjustaModo();
 }
 $("col-cancelar-edicao").addEventListener("click", colLimpa);
+
+// ---------- bases prontas (catalogo) ----------
+
+let colCatalogo = [];
+const COL_SITUACAO = {
+  automatica: "Coleta automática",
+  pesada: "Automática, com arquivo grande — leia a observação",
+  manual: "Sem via automática (o motivo e como obter)",
+};
+
+async function colCarregaCatalogo() {
+  try {
+    colCatalogo = await api("/coletas/catalogo");
+  } catch (err) {
+    return; // sem catalogo o formulario segue funcionando
+  }
+  const sel = $("col-catalogo");
+  for (const [situacao, titulo] of Object.entries(COL_SITUACAO)) {
+    const grupo = document.createElement("optgroup");
+    grupo.label = titulo;
+    for (const b of colCatalogo.filter((x) => x.situacao === situacao)) {
+      const o = document.createElement("option");
+      o.value = b.id;
+      o.textContent = b.nome;
+      grupo.appendChild(o);
+    }
+    if (grupo.children.length) sel.appendChild(grupo);
+  }
+}
+
+$("col-catalogo").addEventListener("change", () => {
+  const b = colCatalogo.find((x) => x.id === $("col-catalogo").value);
+  const info = $("col-catalogo-info");
+  info.hidden = !b;
+  if (!b) return;
+  const fonte = `<b>${esc(b.nome)}</b> · ${esc(b.orgao)} · conferida em ${esc(b.conferido_em)}`;
+  if (!b.config) {
+    info.innerHTML = `${fonte}<br>⚠ <b>Sem coleta automática:</b> ${esc(b.motivo)}<br><b>Como obter:</b> ${esc(b.como_obter)}`;
+    return;
+  }
+  info.innerHTML = `${fonte}<br>${esc(b.obs)}`;
+  colPreenche(b.config);
+  if (!colEditandoId && !$("col-sigla").value.trim()) $("col-sigla").value = b.sigla || "";
+  $("col-preview").innerHTML = "";
+});
+colCarregaCatalogo();
 
 function editarColeta(id) {
   const s = secretariasCache.find((x) => x.id === id);
@@ -512,16 +592,11 @@ function editarColeta(id) {
   colEditandoId = id;
   $("col-sigla").value = s.sigla;
   $("col-sigla").disabled = true;
-  $("col-modo").value = c.modo;
-  $("col-url").value = c.url;
-  $("col-caminho").value = c.caminho || "";
-  $("col-max").value = c.max_paginas;
-  $("col-ini").value = c.pagina_inicial;
-  $("col-render").checked = !!c.renderizar;
-  $("col-cab").value = c.cabecalhos || "";
+  $("col-catalogo").value = "";
+  $("col-catalogo-info").hidden = true;
+  colPreenche(c);
   $("col-cancelar-edicao").hidden = false;
   $("col-estado").textContent = `editando ${s.sigla}`;
-  colAjustaModo();
   irPara("coletar");
   $("col-form").scrollIntoView({ behavior: "smooth", block: "center" });
 }
@@ -537,11 +612,19 @@ $("col-testar").addEventListener("click", async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(colConfig()),
     });
+    const avisos = (r.avisos || []).map((a) => `<div>⚠ ${esc(a)}</div>`).join("");
     if (!r.total_na_pagina) {
-      $("col-preview").innerHTML = "⚠ O site respondeu, mas não encontrei nenhum registro. Ajuste o campo “onde estão os dados”.";
+      $("col-preview").innerHTML = avisos + (colConfig().filtro
+        ? "⚠ O site respondeu, mas nenhuma linha passou pelo filtro. Confira o filtro (ou teste sem ele para ver as colunas)."
+        : "⚠ O site respondeu, mas não encontrei nenhum registro. Ajuste o campo “onde estão os dados”.");
     } else {
-      $("col-preview").innerHTML =
-        `<div>✅ ${r.total_na_pagina} registro(s) na 1ª página, ${r.colunas.length} coluna(s). Prévia:</div>` +
+      // varias combinacoes de variaveis: a previa mostra so a primeira
+      const combos = r.combinacoes > 1 ? ` — do 1º de ${r.combinacoes} pedidos (um por combinação das variáveis)` : "";
+      const total = `${r.total_na_pagina}${r.parcial ? "+" : ""}`;
+      const parcial = r.parcial ? " A prévia leu só o começo do arquivo; a coleta lê tudo." : "";
+      const oque = colConfig().modo === "arquivo" ? "arquivo(s) a guardar" : "registro(s) na 1ª página";
+      $("col-preview").innerHTML = avisos +
+        `<div>✅ ${total} ${oque}${combos}, ${r.colunas.length} coluna(s).${parcial} Prévia:</div>` +
         `<div class="prev-wrap"><table><thead><tr>${r.colunas.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>` +
         r.linhas.map((l) => `<tr>${r.colunas.map((c) => `<td title="${esc(l[c])}">${esc(l[c])}</td>`).join("")}</tr>`).join("") +
         "</tbody></table></div>";
