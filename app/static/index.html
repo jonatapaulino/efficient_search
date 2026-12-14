@@ -15,7 +15,7 @@
   try { _tema = localStorage.getItem("tema") || "auto"; } catch (e) {}
   aplicarTema(_tema);
 </script>
-<link rel="stylesheet" href="style.css?v=14">
+<link rel="stylesheet" href="style.css?v=15">
 </head>
 <body>
 <div class="app">
@@ -352,26 +352,45 @@
 
   <section class="panel" data-view="coletar">
     <h2>⚙ Fonte de dados — qualquer site</h2>
-    <p class="hint">Para sites que <b>não</b> são só lista de PDFs: uma API (JSON) ou uma página com tabela. Preencha, clique em <b>Testar</b> para ver as colunas antes de salvar, e a coleta vira um CSV.</p>
+    <p class="hint">Para sites que <b>não</b> são só lista de PDFs: uma API (JSON), uma página com tabela ou um arquivo de dados (CSV, planilha, .zip). Preencha, clique em <b>Testar</b> para ver as colunas antes de salvar, e a coleta vira um CSV.</p>
     <form id="col-form" class="col-form">
+      <div class="col-linha">
+        <label class="grow" title="Bases públicas já conferidas: escolher uma preenche o formulário abaixo">base pronta:
+          <select id="col-catalogo"><option value="">— escolher uma base já conferida (opcional) —</option></select>
+        </label>
+      </div>
+      <div id="col-catalogo-info" class="hint" hidden></div>
       <div class="col-linha">
         <input id="col-sigla" placeholder="SIGLA" maxlength="20" required>
         <select id="col-modo" title="Como ler a resposta do site">
           <option value="json">API / JSON</option>
           <option value="tabela_html">Página com tabela (HTML)</option>
+          <option value="planilha">Arquivo de dados (CSV, planilha .xlsx, .zip)</option>
           <option value="arquivos">Lista de arquivos (baixa Drive e links do portal)</option>
+          <option value="arquivo">Guardar o arquivo como está (PDF, .zip, mapa…)</option>
         </select>
-        <input id="col-url" class="grow" placeholder="https://site.pa.gov.br/api/dados?pagina={page}" maxlength="2000" required title="Use {page} na URL se o site tem várias páginas (ela é trocada por 1, 2, 3…)">
+        <input id="col-url" class="grow" placeholder="https://site.pa.gov.br/api/dados?pagina={page}" maxlength="4000" required title="Marcadores: {page} = número da página (1, 2, 3…) · {offset} = deslocamento (0, tamanho, 2×tamanho…) · {nome} = uma variável do campo “variáveis”">
       </div>
       <div class="col-linha">
-        <input id="col-caminho" class="grow" placeholder="onde estão os dados (opcional) — JSON: dados.itens · tabela: table.lista" maxlength="255" title="JSON: caminho até a lista (vazio = acha sozinho). Tabela: seletor CSS (vazio = a maior tabela da página).">
-        <label title="Quantas páginas buscar no máximo (só vale se a URL tem {page})">páginas: <input id="col-max" type="number" min="1" max="5000" value="1" style="width:70px"></label>
+        <input id="col-caminho" class="grow" placeholder="onde estão os dados (opcional) — JSON: dados.itens · tabela: table.lista" maxlength="255" title="JSON: caminho até a lista (vazio = acha sozinho; features.*.properties = o campo properties de cada item). Tabela: seletor CSS (vazio = a maior tabela da página). Arquivo de dados: aba da planilha ou arquivo dentro do .zip.">
+        <label title="Quantas páginas buscar no máximo (só vale se o endereço tem {page} ou {offset})">páginas: <input id="col-max" type="number" min="1" max="5000" value="1" style="width:70px"></label>
         <label title="Primeiro número que entra no {page}">começa em: <input id="col-ini" type="number" min="0" value="1" style="width:70px"></label>
+        <label title="Quantas linhas o site devolve por pedido — só para endereços com {offset} (0 = não usa)">tamanho da página: <input id="col-passo" type="number" min="0" max="1000000" value="0" style="width:80px"></label>
+        <label id="col-cabecalho-label" hidden title="Em que linha do arquivo estão os nomes das colunas (as linhas de título antes dela ficam de fora)">linha do cabeçalho: <input id="col-cabecalho-linha" type="number" min="1" max="100000" value="1" style="width:70px"></label>
         <label id="col-render-label" hidden title="Carrega a página num Chrome de verdade (para tabelas montadas por JavaScript)"><input type="checkbox" id="col-render"> página com JavaScript</label>
       </div>
-      <details>
-        <summary>avançado — cabeçalhos (ex.: token de acesso)</summary>
-        <textarea id="col-cab" rows="2" placeholder="Authorization: Bearer xxxxx" maxlength="2000"></textarea>
+      <details id="col-avancado">
+        <summary>avançado — variáveis, filtro, pedido por POST e cabeçalhos</summary>
+        <label class="col-campo">variáveis <span class="hint">— uma por linha; a coleta faz um pedido por valor e o valor vira coluna. Use <code>{nome}</code> no endereço.</span>
+          <textarea id="col-variaveis" rows="2" placeholder="ano = 2020..2025&#10;mun = municipios-pa-6" maxlength="4000"></textarea></label>
+        <p class="hint">Valores: <code>a, b, c</code> · <code>2018..2025</code> · <code>municipios-pa</code> (144 códigos do IBGE, 7 dígitos) · <code>municipios-pa-6</code> (6 dígitos). Todos os códigos num pedido só: <code>{todos-municipios-pa}</code> ou <code>{todos-municipios-pa-6}</code> direto no endereço.</p>
+        <label class="col-campo">filtro <span class="hint">— uma condição por linha; só as linhas que passam em todas são guardadas.</span>
+          <textarea id="col-filtro" rows="2" placeholder="SG_UF = PA" maxlength="2000"></textarea></label>
+        <p class="hint"><code>coluna = valor</code> · <code>!=</code> diferente · <code>~</code> contém · <code>!~</code> não contém · <code>^=</code> começa com · <code>a|b</code> um ou outro. Não diferencia maiúsculas nem acentos.</p>
+        <label class="col-campo">corpo do pedido <span class="hint">— preenchido, o pedido vai por POST (aceita os mesmos marcadores do endereço).</span>
+          <textarea id="col-corpo" rows="2" placeholder='{"filtro": {"uf": 15}, "ano": {ano}}' maxlength="20000"></textarea></label>
+        <label class="col-campo">cabeçalhos <span class="hint">— ex.: token de acesso.</span>
+          <textarea id="col-cab" rows="2" placeholder="Authorization: Bearer xxxxx" maxlength="2000"></textarea></label>
         <p class="hint">Valores já guardados aparecem como ******** — deixe assim para manter.</p>
       </details>
       <div class="start-actions">
@@ -438,6 +457,6 @@
 </div>
 
 <div id="toast"></div>
-<script src="app.js?v=29"></script>
+<script src="app.js?v=30"></script>
 </body>
 </html>
