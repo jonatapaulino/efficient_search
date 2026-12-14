@@ -163,7 +163,7 @@ docker compose up -d --scale worker-discovery=4 --scale worker-download=8
 | `DOC_ORPHAN_HOURS` / `JOB_STALL_HOURS` | `8` / `24` | Reconciliador: PENDING/RUNNING sem atividade além do limite → `FAILED` (só com as filas vazias) |
 | `ORPHAN_MAX_HOURS` | `72` | Acima disso o reconciliador age mesmo com fila cheia |
 | `RECONCILE_CRON` | `*/30 * * * *` | Frequência do reconciliador no Beat |
-| `TAREFA_LIMITE_BRANDO_S` / `TAREFA_LIMITE_S` | `12600` / `13800` | Tempo máximo de uma tarefa (abaixo das 4 h do `consumer_timeout` do RabbitMQ); no brando ela fecha o que faz ou continua numa tarefa nova |
+| `TAREFA_LIMITE_BRANDO_S` / `TAREFA_LIMITE_S` | `12600` / `13800` | Tempo máximo de uma tarefa (bem abaixo das 12 h do `consumer_timeout` do RabbitMQ); no brando ela fecha o que faz ou continua numa tarefa nova |
 | `MAX_CONTINUACOES` / `MAX_REENTREGAS` | `20` / `5` | Continuações de uma coleta longa / voltas à fila de uma mensagem que derruba o worker (depois: fila de erros) |
 | `DOWNLOADS_DIR` | `./downloads` | Pasta dos arquivos no computador/servidor (`ARQUIVOS_DIR` = a mesma vista de dentro dos containers; `LOCAL_EXPORT_DIR` é o nome antigo) |
 | `SEGREDOS_DIR` | `/segredos` | Autorização do Drive e senha do e-mail (volume `segredos-data`, fora da pasta de arquivos) |
@@ -263,8 +263,9 @@ Indisponíveis (sem API alcançável — endpoints não respondem): `compras`, `
 
 - **Sem acesso à rede interna**: crawl, downloads, coleta genérica e o Chrome headless não acessam os serviços do próprio sistema (rabbitmq, postgres, flower, a rede do Docker), `localhost`, `host.docker.internal` nem os metadados da nuvem (169.254.x) — nem por redirecionamento, nem por DNS que aponte para dentro. A intranet comum (10.x, 172.16–31.x, 192.168.x fora da rede do Docker) continua liberada. Destino interno que **deve** ser coletado: `DESTINOS_PERMITIDOS` no `.env`.
 - **Painel**: recusa pedidos de outros sites (proteção contra CSRF) e nomes desconhecidos (`PAINEL_HOSTS`); não tem login — publique só atrás de túnel/proxy com autenticação.
-- **Segredos** (autorização do Drive, senha do e-mail) ficam no volume `segredos-data`, fora da pasta de arquivos (que é servida e enviada ao Drive). O token do Chrome headless não aparece nas mensagens de erro.
-- **Containers sem root (opcional)**: com `APP_UID`/`APP_GID` no `.env` (no servidor: `id -u` / `id -g`), os containers rodam com esse usuário; na primeira subida os arquivos de `downloads/` e dos segredos passam para esse dono (pode demorar com muitos arquivos). O `./secrets/gdrive.json` (service account) precisa ser legível por ele. Sem as variáveis, tudo roda como root, como antes.
+- **Segredos** (autorização do Drive, senha do e-mail) ficam no volume `segredos-data`, fora da pasta de arquivos (que é servida e enviada ao Drive). Eles saem do lugar antigo só quando o volume existe: use o `docker-compose.yml` da mesma versão da imagem (o `deploy/atualizar.sh` já faz isso). O token do Chrome headless não aparece nas mensagens de erro.
+- **Chrome headless (browserless)**: fica numa rede própria (`navegador`), junto só do painel e dos workers que o usam — não alcança o banco nem as filas. **Troque o `BROWSERLESS_TOKEN`**: as proteções contra endereços internos valem para as páginas que a coleta abre, e o token é o que impede outra sessão do Chrome de ser aberta sem elas.
+- **Containers sem root (opcional)**: com `APP_UID`/`APP_GID` no `.env` (no servidor: `id -u` / `id -g`), os containers rodam com esse usuário; na primeira subida os arquivos de `downloads/` e dos segredos passam para esse dono (pode demorar com muitos arquivos) e fica gravado o marcador `downloads/.dono-<uid>-<gid>`: nas subidas seguintes só o primeiro nível é conferido. Comandos manuais também devem rodar com esse usuário — `docker compose exec -u <APP_UID>:<APP_GID> ...` —, senão o que eles criam fica do root; se já rodou como root, apague `downloads/.dono-*` e reinicie (`docker compose restart`) para conferir tudo de novo. O `./secrets/gdrive.json` (service account) precisa ser legível por ele. Sem as variáveis, tudo roda como root, como antes.
 - **Explorador de arquivos do servidor** (`ferramentas/explorar_arquivos.py`): só leitura, só pelo próprio computador (túnel SSH), sem pastas ocultas e com HTML/SVG só como download.
 
 ## Juntar pastas de órgão duplicadas (uma vez, após atualizar)
@@ -275,6 +276,8 @@ Versões antigas criavam pastas diferentes para o mesmo órgão (`IDEFLORBIO`, `
 docker compose exec worker-download python -m app.juntar_pastas            # mostra o plano
 docker compose exec worker-download python -m app.juntar_pastas --aplicar  # executa
 ```
+
+Com `APP_UID`/`APP_GID` no `.env`, acrescente `-u <APP_UID>:<APP_GID>` depois de `exec` (ex.: `docker compose exec -u 1000:1000 worker-download ...`): as pastas criadas pelo script ficam com o dono certo.
 
 ## Estrutura
 
