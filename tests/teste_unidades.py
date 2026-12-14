@@ -235,13 +235,21 @@ check(doc(d_batimento).status_download == DownloadStatus.PENDING and pend(j) == 
 velho = agora - timedelta(hours=48)
 j_vivo = novo_job(pending=1, started_at=velho)  # contador com atividade agora (padrao)
 j_parado = novo_job(pending=1, started_at=velho)
+# coleta com o aviso de limite de paginas: o motivo da falha passa por cima;
+# o progresso do Drive continua (o painel mostra a fase dele)
+j_coleta = novo_job(pending=1, tipo="coleta", started_at=velho, progresso_json='{"aviso": "parou no limite"}')
+j_drive = novo_job(pending=1, tipo="drive", started_at=velho, progresso_json='{"fase": "enviando", "feitos": 3}')
 with SessionLocal() as s:
-    s.execute(update(JobPending).where(JobPending.job_id == j_parado).values(atividade_em=velho))
+    s.execute(update(JobPending).where(JobPending.job_id.in_([j_parado, j_coleta, j_drive])).values(atividade_em=velho))
     s.commit()
 tasks.reconcile_stalled()
 check(job(j_vivo).status == JobStatus.RUNNING, "job antigo com unidade concluida ha pouco segue RUNNING")
 check(job(j_parado).status == JobStatus.FAILED and "parou" in (job(j_parado).progresso_json or ""),
       "job antigo sem atividade nenhuma -> FAILED, com o motivo")
+check(job(j_coleta).status == JobStatus.FAILED and '"erro"' in job(j_coleta).progresso_json,
+      f"coleta parada com aviso: o motivo da falha fica no lugar ({job(j_coleta).progresso_json})")
+check(job(j_drive).status == JobStatus.FAILED and '"fase": "enviando"' in job(j_drive).progresso_json,
+      "envio ao Drive parado: o progresso dele continua")
 
 # faxina dos marcadores e reenvio das dead letters gravadas com o broker fora
 with SessionLocal() as s:

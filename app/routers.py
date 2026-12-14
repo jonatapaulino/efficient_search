@@ -1338,6 +1338,13 @@ def progresso_tarefas(s: Session = Depends(get_session)):
                     else "falhou"
                 )
             )
+            if ok and not rodando:
+                try:
+                    aviso = json.loads(job.progresso_json or "{}").get("aviso")
+                except (ValueError, AttributeError):
+                    aviso = None
+                if aviso:
+                    t["texto"] += f" · atenção: {aviso}"
         else:
             urls = s.execute(
                 select(Documento.url_origem).where(Documento.job_id == job.id).limit(3000)
