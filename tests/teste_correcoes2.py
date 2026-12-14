@@ -6,7 +6,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 
-from app import coleta, tasks, transparencia
+from app import coleta, config, tasks, transparencia
 from app.database import SessionLocal, init_db
 from app.models import (Documento, DownloadStatus, JobPending, JobStatus,
                         ScrapingJob)
@@ -120,6 +120,8 @@ with SessionLocal() as s:
                     status_download=DownloadStatus.SUCCESS, created_at=velho,
                     downloaded_at=datetime.now(timezone.utc)))
     s.commit(); ida, idp = ativo.id, parado.id
+# filas comprovadamente vazias (sem RabbitMQ aqui: consulta simulada)
+tasks.broker.queue_depths = lambda: {config.Q_DISCOVERY: 0, config.Q_DOWNLOAD: 0, config.Q_DEAD: 0}
 tasks.reconcile_stalled()
 with SessionLocal() as s:
     check(s.get(ScrapingJob, ida).status == JobStatus.RUNNING, "job antigo mas com atividade recente segue RUNNING")

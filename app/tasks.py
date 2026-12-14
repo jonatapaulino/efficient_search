@@ -17,8 +17,9 @@ import httpx
 import pika
 from bs4 import BeautifulSoup
 from celery import Task
+from celery.exceptions import SoftTimeLimitExceeded
 from celery.signals import worker_ready
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, OperationalError as SAOperationalError
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
@@ -28,6 +29,7 @@ from app import (
 )
 from app.celery_app import celery
 from app.database import SessionLocal, init_db
+from app.erros import ErroTransitorio
 from app.models import (
     ColetaFila,
     CrawledPage,
@@ -38,6 +40,8 @@ from app.models import (
     JobStatus,
     ScrapingJob,
     Secretaria,
+    TarefaReentrega,
+    UnidadeFeita,
 )
 
 log = logging.getLogger(__name__)
@@ -64,6 +68,8 @@ TRANSIENT_ERRORS = (
     # resposta nao-JSON (ex.: pagina HTML de erro com status 200 — pods
     # derrubados no gateway) — transitiva por natureza
     json.JSONDecodeError,
+    # coletores: fonte fora do ar ou resposta fora do formato (nunca "sem dados")
+    ErroTransitorio,
 )
 
 DEAD_REQUEUEABLE = (
@@ -102,22 +108,46 @@ def _on_worker_ready(**_kwargs):
 # ---------- helpers de job (contador em voo -> COMPLETED quando drena) ----------
 
 
+def _uuid(valor) -> uuid.UUID:
+    return valor if isinstance(valor, uuid.UUID) else uuid.UUID(str(valor))
+
+
 def _inc_pending(session, job_id: uuid.UUID, n: int = 1) -> None:
     session.execute(
         update(JobPending)
         .where(JobPending.job_id == job_id)
-        .values(pending=JobPending.pending + n)
+        .values(pending=JobPending.pending + n, atividade_em=func.now())
     )
 
 
-def finish_task_unit(session, job_id: uuid.UUID | None) -> None:
-    """Decrementa o pendente; zerando, marca o job COMPLETED."""
+def finish_task_unit(session, job_id: uuid.UUID | None, unidade: str | None = None,
+                     filhos: list | None = None) -> None:
+    """Desconta UMA unidade do job; zerando, marca o job COMPLETED (faz o commit).
+
+    `unidade` (id da tarefa) torna o desconto idempotente: a mesma unidade
+    descontada de novo (mensagem reentregue, retry, fila de erros) nao conta —
+    antes o contador zerava antes da hora e o job aparecia concluido com
+    trabalho rodando. `filhos`: tarefas filhas gravadas junto, publicadas
+    depois do commit por _publica_filhos."""
     if job_id is None:
         return
+    job_id = _uuid(job_id)
+    if unidade is not None:
+        nova = session.execute(
+            pg_insert(UnidadeFeita)
+            .values(job_id=job_id, unidade=str(unidade)[:64],
+                    filhos=json.dumps(filhos, ensure_ascii=False) if filhos else None)
+            .on_conflict_do_nothing(index_elements=["job_id", "unidade"])
+            .returning(UnidadeFeita.unidade)
+        ).scalar_one_or_none()
+        if nova is None:
+            log.info("Unidade %s do job %s ja tinha sido descontada — ignorada", unidade, job_id)
+            session.commit()
+            return
     remaining = session.execute(
         update(JobPending)
         .where(JobPending.job_id == job_id)
-        .values(pending=JobPending.pending - 1)
+        .values(pending=JobPending.pending - 1, atividade_em=func.now())
         .returning(JobPending.pending)
     ).scalar_one_or_none()
     if remaining is None:
@@ -188,6 +218,122 @@ def _job_cancelado(job_id: uuid.UUID) -> bool:
     return st == JobStatus.CANCELLED
 
 
+def _trava_job_ativo(session, job_id: uuid.UUID) -> bool:
+    """Trava o contador do job ate o commit e diz se o job continua RUNNING.
+    O cancelamento trava o mesmo contador: ou ele espera esta transacao (e ve,
+    e limpa, os documentos que ela criou) ou esta transacao ve o job cancelado e
+    nao cria nada — antes, documentos gravados logo apos o cancelamento ficavam
+    PENDING para sempre. Mesma ordem de travas de finish_task_unit (contador e
+    depois o job): sem impasse entre as duas."""
+    session.execute(
+        select(JobPending.pending).where(JobPending.job_id == job_id).with_for_update()
+    ).first()
+    st = session.execute(select(ScrapingJob.status).where(ScrapingJob.id == job_id)).scalar_one_or_none()
+    return st == JobStatus.RUNNING
+
+
+def _id_tarefa(job_id, *partes) -> str:
+    """Id DETERMINISTICO de uma tarefa filha (mesmo job + mesma pagina/documento =
+    mesmo id). Publicar de novo, na reentrega do pai, nao cria unidade nova: o
+    desconto continua acontecendo uma vez so."""
+    return str(uuid.uuid5(uuid.NAMESPACE_URL, "|".join([str(job_id), *map(str, partes)])))
+
+
+def _unidade_registrada(job_id, unidade) -> tuple[bool, list]:
+    """(a unidade ja gravou o resultado?, filhos ainda nao publicados)."""
+    if unidade is None:
+        return False, []
+    with SessionLocal() as s:
+        linha = s.execute(
+            select(UnidadeFeita.filhos).where(
+                UnidadeFeita.job_id == _uuid(job_id), UnidadeFeita.unidade == str(unidade)[:64]
+            )
+        ).first()
+    if linha is None:
+        return False, []
+    return True, (json.loads(linha[0]) if linha[0] else [])
+
+
+# tarefas que podem ser filhas (publicadas a partir da lista gravada no banco)
+_TAREFAS_FILHAS = ("discover_page", "download_document", "fetch_dataset_mes")
+
+
+def _filho(tarefa: str, task_id: str, payload: dict, documento_id=None) -> dict:
+    return {"t": tarefa, "id": task_id, "p": payload, "doc": str(documento_id) if documento_id else None}
+
+
+def _publica_filhos(job_id, unidade, filhos: list) -> None:
+    """Publica as tarefas filhas gravadas junto com a unidade. A que nao entra
+    na fila e fechada na hora (documento FAILED / unidade descontada) para o job
+    nao esperar por ela para sempre. No fim, apaga a lista ja publicada."""
+    job_id = _uuid(job_id)
+    for f in filhos or []:
+        if f.get("t") not in _TAREFAS_FILHAS:
+            log.error("Tarefa filha desconhecida ignorada: %r", f.get("t"))
+            continue
+        try:
+            globals()[f["t"]].apply_async(args=[f["p"]], task_id=f["id"])
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception:
+            log.exception("Falha ao enfileirar %s — fechando a unidade", f["t"])
+            with SessionLocal() as s:
+                if f.get("doc"):
+                    _fecha_documento(s, uuid.UUID(f["doc"]), job_id, status_download=DownloadStatus.FAILED,
+                                     erro="Não consegui pôr na fila de download")
+                else:
+                    finish_task_unit(s, job_id, f["id"])
+    if unidade is not None and filhos:
+        with SessionLocal() as s:
+            s.execute(
+                update(UnidadeFeita)
+                .where(UnidadeFeita.job_id == job_id, UnidadeFeita.unidade == str(unidade)[:64])
+                .values(filhos=None)
+            )
+            s.commit()
+
+
+def _ja_feita(job_id, unidade) -> bool:
+    """Reentrega de uma unidade que ja gravou o resultado: so publica o que
+    faltou publicar (o worker caiu entre gravar e publicar) e encerra."""
+    feita, filhos = _unidade_registrada(job_id, unidade)
+    if not feita:
+        return False
+    if filhos:
+        log.warning("Unidade %s do job %s reentregue: publicando de novo %d tarefa(s) filha(s)",
+                    unidade, job_id, len(filhos))
+        _publica_filhos(job_id, unidade, filhos)
+    return True
+
+
+_BATIMENTOS: dict = {}
+
+
+def _batimento(job_id=None, documento_id=None, intervalo_s: float = 60) -> None:
+    """Registra que o trabalho esta vivo (o reconciliador nao o trata como
+    perdido). No maximo uma gravacao por `intervalo_s` para cada item."""
+    chave = str(documento_id or job_id)
+    agora = time.monotonic()
+    if agora - _BATIMENTOS.get(chave, float("-inf")) < intervalo_s:
+        return
+    if len(_BATIMENTOS) > 10000:
+        _BATIMENTOS.clear()
+    _BATIMENTOS[chave] = agora
+    try:
+        with SessionLocal() as s:
+            if documento_id:
+                s.execute(update(Documento).where(Documento.id == _uuid(documento_id))
+                          .values(atividade_em=func.now()))
+            if job_id:
+                s.execute(update(JobPending).where(JobPending.job_id == _uuid(job_id))
+                          .values(atividade_em=func.now()))
+            s.commit()
+    except SoftTimeLimitExceeded:
+        raise
+    except Exception:
+        log.warning("Nao consegui registrar a atividade (job %s, doc %s)", job_id, documento_id, exc_info=True)
+
+
 def _effective_depth(secretaria, max_depth: int | None) -> int:
     """Precedencia: parametro do disparo > coluna da secretaria > default global."""
     if max_depth is not None:
@@ -226,37 +372,8 @@ def start_job_for_secretaria(
 
 def _enqueue_discover(url, job_id, secretaria_id, depth, force, max_depth, render=False):
     discover_page.apply_async(
-        args=[{
-            "url": url,
-            "job_id": str(job_id),
-            "secretaria_id": str(secretaria_id),
-            "depth": depth,
-            "max_depth": max_depth,
-            "render": render,
-            "force": force,
-        }]
+        args=[_payload_discover(url, job_id, secretaria_id, depth, force, max_depth, render)]
     )
-
-
-def _enqueue_download(url, job_id, secretaria_id, documento_id):
-    download_document.apply_async(
-        args=[{
-            "url": url,
-            "job_id": str(job_id),
-            "secretaria_id": str(secretaria_id),
-            "documento_id": str(documento_id),
-        }]
-    )
-
-
-def _enqueue_compensate(session, job_id, enqueue_fn, on_fail):
-    """Publica e, se a publicacao falhar, desfaz o incremento de pendente."""
-    try:
-        enqueue_fn()
-    except Exception:
-        log.exception("Falha ao enfileirar — compensando pending")
-        on_fail()
-        finish_task_unit(session, job_id)
 
 
 ERRO_LINK_QUEBRADO = "Link quebrado ou bloqueado"
@@ -265,8 +382,16 @@ ERRO_NAO_PDF = "Não é PDF"
 ERROS_PERMANENTES = (ERRO_LINK_QUEBRADO, ERRO_NAO_PDF)
 
 
+class TarefaInterrompida(Exception):
+    """A mensagem voltou a fila vezes demais: o processo morre no meio dela."""
+
+
 def motivo_legivel(exc: BaseException) -> str:
     """Motivo de uma falha em portugues, para o painel."""
+    if isinstance(exc, TarefaInterrompida):
+        return str(exc)
+    if isinstance(exc, SoftTimeLimitExceeded):
+        return f"passou do tempo limite da tarefa ({config.TAREFA_LIMITE_BRANDO_S // 60} min)"
     if isinstance(exc, httpx.HTTPStatusError):
         return f"o site respondeu HTTP {exc.response.status_code}"
     if isinstance(exc, httpx.TimeoutException):
@@ -278,10 +403,73 @@ def motivo_legivel(exc: BaseException) -> str:
     return f"{exc.__class__.__name__}: {str(exc)[:200]}"
 
 
+# tarefas que ABREM o job: se uma delas morre e o job fica sem nenhum arquivo,
+# o job falhou (antes aparecia "concluido, nada novo")
+_TAREFAS_RAIZ = ("app.tasks.discover_dataset", "app.tasks.coletar_fonte")
+
+
+def _falha_da_raiz(job_id, motivo: str) -> None:
+    jid = _uuid(job_id)
+    with SessionLocal() as s:
+        tem_arquivo = s.execute(
+            select(Documento.id).where(Documento.job_id == jid,
+                                       Documento.status_download == DownloadStatus.SUCCESS).limit(1)
+        ).first()
+        if tem_arquivo is None:
+            s.execute(
+                update(ScrapingJob)
+                .where(ScrapingJob.id == jid, ScrapingJob.status == JobStatus.COMPLETED)
+                .values(status=JobStatus.FAILED, progresso_json=json.dumps({"erro": motivo}, ensure_ascii=False))
+            )
+            s.commit()
+
+
+def _conta_reentrega(task_id: str) -> int:
+    """Soma uma volta a fila desta mensagem (processo morreu no meio)."""
+    with SessionLocal() as s:
+        n = s.execute(
+            pg_insert(TarefaReentrega)
+            .values(task_id=str(task_id)[:64], entregas=1)
+            .on_conflict_do_update(
+                index_elements=["task_id"],
+                set_={"entregas": TarefaReentrega.entregas + 1, "atualizada_em": func.now()},
+            )
+            .returning(TarefaReentrega.entregas)
+        ).scalar_one()
+        s.commit()
+    return n
+
+
 class DeadLetterTask(Task):
     """Ao esgotar os retries, publica o payload na DLX para analise manual."""
 
     abstract = True
+
+    def __call__(self, *args, **kwargs):
+        # Mensagem venenosa: com acks_late + reject_on_worker_lost, a tarefa que
+        # derruba o processo (falta de memoria, arquivo gigante) volta a fila
+        # SEMPRE e trava o worker num ciclo sem fim. Depois de MAX_REENTREGAS
+        # voltas, ela vai para a fila de erros e a unidade e fechada.
+        # (chama self.run direto: Task.__call__ empilharia um request sem o id)
+        info = getattr(self.request, "delivery_info", None) or {}
+        tid = getattr(self.request, "id", None)
+        if info.get("redelivered") and tid:
+            try:
+                n = _conta_reentrega(tid)
+            except SoftTimeLimitExceeded:
+                raise
+            except Exception:
+                log.warning("Nao consegui contar a reentrega de %s", tid, exc_info=True)
+                n = 0
+            if n > config.MAX_REENTREGAS:
+                exc = TarefaInterrompida(
+                    f"a tarefa foi interrompida {n} vezes no meio (falta de memória ou o "
+                    "processo caiu) — desisti para não travar o sistema"
+                )
+                log.error("Mensagem venenosa %s[%s]: %s", self.name, tid, exc)
+                self.on_failure(exc, tid, args, kwargs, None)
+                return None
+        return self.run(*args, **kwargs)
 
     def on_failure(self, exc, task_id, args, kwargs, einfo):
         payload = args[0] if args else kwargs
@@ -289,6 +477,7 @@ class DeadLetterTask(Task):
         dead = {"task": self.name, "payload": payload}
         if not broker.send_to_dead(dead, str(exc)):
             # Broker fora do ar — persiste local para nao perder o dead letter
+            # (reconcile_stalled reenvia para a fila de erros quando ele voltar)
             try:
                 with SessionLocal() as s:
                     s.add(
@@ -312,7 +501,14 @@ class DeadLetterTask(Task):
                         erro=f"Falhou depois de várias tentativas: {motivo_legivel(exc)}",
                     )
                 elif job_id:
-                    finish_task_unit(s, job_id)  # unidade de pagina (sem documento)
+                    # unidade sem documento (pagina, enumeracao, coleta): pelo id da
+                    # tarefa, para nao descontar de novo numa reentrega
+                    finish_task_unit(s, job_id, task_id)
+            if job_id and not doc_id and (
+                self.name in _TAREFAS_RAIZ
+                or (self.name == "app.tasks.discover_page" and not int(payload.get("depth") or 0))
+            ):
+                _falha_da_raiz(job_id, motivo_legivel(exc))
         except Exception:
             log.exception("Falha ao fechar unidade morta (job=%s doc=%s)", job_id, doc_id)
 
@@ -349,11 +545,13 @@ def _page_key(url: str) -> str:
 def _claim_page(session, url: str, job_id: uuid.UUID, force: bool = False) -> bool:
     """Tenta reclamar a pagina p/ este crawl. True = pode raspar (nova ou
     claim expirada); False = outro job/worker raspou dentro da janela.
-    Com `force`, ignora a janela de outras rodadas, mas continua visitando cada
-    pagina UMA vez por execucao (senao as paginas que linkam umas as outras
-    fazem a fila crescer sem fim)."""
+    Com `force`, ignora a janela de outras rodadas. Nos dois casos cada pagina
+    e visitada UMA vez por execucao (senao as paginas que linkam umas as outras
+    fazem a fila crescer sem fim num job longo, e a tarefa da pagina deixa de
+    ter um id unico dentro do job)."""
     cutoff = datetime.now(timezone.utc) - timedelta(hours=config.CRAWL_DEDUP_HOURS)
-    refazer = CrawledPage.job_id != job_id if force else CrawledPage.crawled_at < cutoff
+    outro_job = CrawledPage.job_id.is_distinct_from(job_id)
+    refazer = outro_job if force else (outro_job & (CrawledPage.crawled_at < cutoff))
     claimed = session.execute(
         pg_insert(CrawledPage)
         .values(url_hash=_page_key(url), url=url, job_id=job_id)
@@ -563,30 +761,280 @@ def _fallback_url(url: str, base_url: str | None) -> str | None:
     return parsed._replace(scheme=base.scheme or parsed.scheme, netloc=base.netloc).geturl()
 
 
-def _baixa_doc_pdf(dataset: str, doc: dict, seen: Optional[dict] = None) -> bool:
-    """Baixa um PDF de anexo do dataset para a pasta de arquivos.
-    doc: {'url', 'orgao', 'sub', 'nome'}. Pula se o arquivo ja existe ou
-    se o conteudo ja foi gravado na mesma pasta (docs duplicados — ex.:
-    termo e plano de trabalho apontando pro mesmo binario)."""
-    pasta = f"{doc['orgao']}/{dataset}/documentos/{doc.get('sub') or '_avulso'}"
-    rel = f"{pasta}/{doc['nome']}"
-    if storage.existe(rel):
+# ---------- anexos dos datasets (editais, termos, planos de trabalho...) ----------
+
+# primeiros bytes -> extensao (o titulo do anexo nem sempre diz o tipo, e o PNCP
+# serve PDF, ZIP, DOCX, XLSX, imagens...)
+_ASSINATURAS = (
+    (b"%PDF-", ".pdf"),
+    (b"PK\x03\x04", ".zip"),
+    (b"PK\x05\x06", ".zip"),
+    (b"Rar!\x1a\x07", ".rar"),
+    (b"7z\xbc\xaf\x27\x1c", ".7z"),
+    (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", ".doc"),  # Office antigo (doc/xls/ppt)
+    (b"\x89PNG\r\n\x1a\n", ".png"),
+    (b"\xff\xd8\xff", ".jpg"),
+    (b"GIF87a", ".gif"),
+    (b"GIF89a", ".gif"),
+    (b"II*\x00", ".tif"),
+    (b"MM\x00*", ".tif"),
+    (b"{\\rtf", ".rtf"),
+)
+# extensoes do titulo compativeis com o tipo detectado (senao soma a certa)
+_MESMO_TIPO = {
+    ".zip": {".zip"},
+    ".docx": {".docx", ".docm", ".dotx"},
+    ".xlsx": {".xlsx", ".xlsm", ".xltx"},
+    ".pptx": {".pptx", ".pptm", ".ppsx"},
+    ".doc": {".doc", ".dot"},
+    ".xls": {".xls", ".xlt"},
+    ".ppt": {".ppt", ".pps"},
+    ".jpg": {".jpg", ".jpeg", ".jfif"},
+    ".tif": {".tif", ".tiff"},
+}
+
+
+class _AnexoInvalido(Exception):
+    """O site devolveu algo que nao e o arquivo (pagina de erro, vazio, grande
+    demais, acesso negado): conta como falha do anexo, sem repetir agora."""
+
+
+def _extensao_do_zip(tmp) -> str:
+    """ZIP, ou documento Office/LibreOffice (que tambem sao ZIP por dentro)."""
+    import zipfile
+
+    try:
+        tmp.seek(0)
+        with zipfile.ZipFile(tmp) as z:
+            nomes = set(z.namelist())
+            for marca, ext in (("word/document.xml", ".docx"), ("xl/workbook.xml", ".xlsx"),
+                               ("ppt/presentation.xml", ".pptx")):
+                if marca in nomes:
+                    return ext
+            if "mimetype" in nomes:
+                with z.open("mimetype") as f:
+                    tipo = f.read(100)
+                for marca, ext in ((b"opendocument.text", ".odt"), (b"opendocument.spreadsheet", ".ods"),
+                                   (b"opendocument.presentation", ".odp")):
+                    if marca in tipo:
+                        return ext
+    except (zipfile.BadZipFile, OSError, ValueError, KeyError, RuntimeError, NotImplementedError):
+        pass
+    finally:
+        tmp.seek(0)
+    return ".zip"
+
+
+def _extensao_do_ole(tmp) -> str:
+    """Office antigo: o nome do fluxo interno diz se e texto, planilha ou slides."""
+    tmp.seek(0)
+    trecho = tmp.read(8 * 1024 * 1024)
+    tmp.seek(0)
+    for marca, ext in (("Workbook", ".xls"), ("Book", ".xls"), ("PowerPoint Document", ".ppt"),
+                       ("WordDocument", ".doc")):
+        if marca.encode("utf-16-le") in trecho:
+            return ext
+    return ".doc"
+
+
+def _extensao_do_conteudo(tmp, primeiros: bytes) -> str | None:
+    for assinatura, ext in _ASSINATURAS:
+        if primeiros.startswith(assinatura):
+            if ext == ".zip":
+                return _extensao_do_zip(tmp)
+            if ext == ".doc":
+                return _extensao_do_ole(tmp)
+            return ext
+    return None
+
+
+def _parece_pagina(primeiros: bytes, tipo: str) -> bool:
+    """Pagina HTML / resposta JSON no lugar do arquivo (erro com HTTP 200)."""
+    cabeca = primeiros.lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    if cabeca.startswith((b"<!doctype html", b"<html", b"<head", b"<body")) or b"<html" in cabeca:
+        return True
+    tipo = (tipo or "").split(";")[0].strip().lower()
+    return tipo in ("text/html", "application/xhtml+xml", "application/json", "application/problem+json")
+
+
+class _AnexoSumiu(Exception):
+    """404/410: o anexo foi retirado do site (nada a baixar, nao e falha nossa)."""
+
+
+def _baixa_para_tmp(url: str, tmp) -> tuple[bytes, str, str]:
+    """Baixa `url` em `tmp` em partes, com teto de tamanho. Devolve (primeiros
+    bytes, sha256, content-type). Erro de servidor/rede sobe (tenta de novo)."""
+    limite = config.ANEXO_MAX_BYTES
+    acima = _AnexoInvalido(f"arquivo maior que o limite de {limite // (1024 * 1024)} MB (ANEXO_MAX_BYTES)")
+    sha = hashlib.sha256()
+    primeiros, total = b"", 0
+    with http_client.new_client() as c, c.stream("GET", url) as resp:
+        code = resp.status_code
+        if code in (404, 410):
+            raise _AnexoSumiu()
+        if 400 <= code < 500 and code not in (408, 429):
+            raise _AnexoInvalido(f"o site respondeu HTTP {code}")
+        resp.raise_for_status()  # 5xx/408/429: transitorio
+        dito = resp.headers.get("content-length", "")
+        if dito.isdigit() and int(dito) > limite:
+            raise acima
+        for chunk in resp.iter_bytes(256 * 1024):
+            total += len(chunk)
+            if total > limite:
+                raise acima
+            if len(primeiros) < 512:
+                primeiros += chunk[: 512 - len(primeiros)]
+            sha.update(chunk)
+            tmp.write(chunk)
+        tipo = resp.headers.get("content-type", "")
+    if not total:
+        raise _AnexoInvalido("o site devolveu um arquivo vazio")
+    return primeiros, sha.hexdigest(), tipo
+
+
+def _sha_do_guardado(rel: str) -> str | None:
+    try:
+        with storage.abrir(rel) as f:
+            sha = hashlib.sha256()
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                sha.update(chunk)
+            return sha.hexdigest()
+    except (OSError, ValueError):
+        return None
+
+
+def _ja_baixado(pasta: str, nome: str) -> bool:
+    """O anexo ja esta na pasta: com o nome exato ou com a extensao que o
+    conteudo pediu ('123-Edital' -> '123-Edital.pdf')."""
+    try:
+        nomes = os.listdir(storage.caminho(pasta))
+    except (OSError, ValueError):
         return False
-    with http_client.new_client() as c:
-        resp = c.get(doc["url"])
-        resp.raise_for_status()
-        body = resp.content
-    if not body.startswith(b"%PDF-"):
-        log.warning("Doc %s nao e PDF (magic bytes) — ignorado", doc["url"])
-        return False
-    if seen is not None:
-        sha = hashlib.sha256(body).hexdigest()
-        hashes = seen.setdefault(pasta, set())
-        if sha in hashes:
-            return False
-        hashes.add(sha)
-    storage.salvar_bytes(body, rel)
-    return True
+    return any(n == nome or (n.startswith(nome + ".") and not n.startswith(".")) for n in nomes)
+
+
+def _baixa_anexo(dataset: str, doc: dict, seen: Optional[dict] = None) -> str:
+    """Baixa um anexo de dataset para <ORGAO>/<dataset>/documentos/<sub>/<nome>.
+
+    doc: {'url','orgao','sub','nome'} + opcionais 'nome_antigo'/'sub_antigo' (o
+    nome que versoes antigas usavam: o arquivo antigo e renomeado, sem baixar
+    duas copias). O tipo vem do conteudo: se o titulo nao tem a extensao certa,
+    ela e somada. Devolve 'existe' | 'novo' | 'migrado' | 'duplicado' (mesmo
+    conteudo ja gravado nesta pasta) | 'sumiu' (404/410). Levanta _AnexoInvalido
+    (nao veio o arquivo) ou o erro de rede/servidor (vale tentar de novo)."""
+    sub = doc.get("sub") or "_avulso"
+    pasta = f"{doc['orgao']}/{dataset}/documentos/{sub}"
+    nome = doc["nome"]
+    if _ja_baixado(pasta, nome):
+        return "existe"
+    antigo = None
+    if doc.get("nome_antigo"):
+        rel_antigo = f"{doc['orgao']}/{dataset}/documentos/{doc.get('sub_antigo') or sub}/{doc['nome_antigo']}"
+        if rel_antigo != f"{pasta}/{nome}" and storage.existe(rel_antigo):
+            antigo = rel_antigo
+    with tempfile.SpooledTemporaryFile(max_size=SPOOL_MAX_BYTES) as tmp:
+        try:
+            primeiros, sha, tipo = _baixa_para_tmp(doc["url"], tmp)
+        except _AnexoSumiu:
+            log.warning("Anexo retirado do site (404/410): %s", doc["url"])
+            return "sumiu"
+        ext = _extensao_do_conteudo(tmp, primeiros)
+        if ext is None and _parece_pagina(primeiros, tipo):
+            raise _AnexoInvalido("o site devolveu uma página em vez do arquivo")
+        ext_nome = os.path.splitext(nome)[1].lower()
+        if ext is None:
+            final = nome if ext_nome else nome + ".bin"
+        elif ext_nome in _MESMO_TIPO.get(ext, {ext}):
+            final = nome
+        else:
+            final = nome + ext
+        rel = f"{pasta}/{final}"
+        if seen is not None:
+            hashes = seen.setdefault(pasta, set())
+            if sha in hashes:
+                return "duplicado"
+            hashes.add(sha)
+        if antigo and _sha_do_guardado(antigo) == sha:
+            storage.mover(antigo, rel)  # mesmo arquivo, nome novo: nao guarda duas copias
+            log.info("Anexo renomeado: %s -> %s", antigo, rel)
+            return "migrado"
+        tmp.seek(0)
+        storage.salvar(tmp, rel)
+    return "novo"
+
+
+def _baixa_anexos(spec, dataset, recorte, siglas, job_id, documento_id) -> tuple[int, int, list]:
+    """Baixa os anexos do periodo. Devolve (novos, falhas, motivos das primeiras).
+
+    Falha = o coletor nao conseguiu listar os anexos de um processo ({'falha':
+    ...}) ou o anexo nao veio (erro que nao e 404/410 depois de 3 tentativas,
+    pagina no lugar do arquivo, grande demais). Antes so ia para o log e a
+    unidade terminava como sucesso — o anexo faltava para sempre."""
+    n_ok = n_falhas = 0
+    motivos: list[str] = []
+    seen: dict = {}
+
+    def _falhou(msg: str) -> None:
+        nonlocal n_falhas
+        n_falhas += 1
+        if len(motivos) < 10:
+            motivos.append(msg[:300])
+
+    for d in spec.iter_docs(recorte, siglas):
+        # loop longo (centenas de anexos, horas): cancelar no painel para aqui
+        if _job_cancelado(job_id):
+            raise _Cancelado()
+        _batimento(job_id, documento_id)
+        if "falha" in d:
+            log.warning("%s: %s", dataset, d["falha"])
+            _falhou(str(d["falha"]))
+            continue
+        resultado = None
+        # ate 3 tentativas: o servidor as vezes fecha a conexao no meio do arquivo
+        for tentativa in range(1, 4):
+            try:
+                resultado = _baixa_anexo(dataset, d, seen)
+                break
+            except SoftTimeLimitExceeded:
+                raise
+            except _AnexoInvalido as exc:
+                log.warning("Anexo %s: %s", d.get("url"), exc)
+                _falhou(f"{d.get('nome')}: {exc}")
+                break
+            except Exception as exc:
+                if tentativa == 3:
+                    log.exception("Anexo %s falhou apos 3 tentativas", d.get("url"))
+                    _falhou(f"{d.get('nome')}: {motivo_legivel(exc)}")
+                else:
+                    log.warning("Anexo %s falhou (tentativa %d/3); repetindo", d.get("url"), tentativa)
+                    time.sleep(config.DOWNLOAD_DELAY_SECONDS * tentativa * 2)
+        n_ok += resultado == "novo"
+        if resultado != "existe":  # so espera depois de ir ao site
+            time.sleep(config.DOWNLOAD_DELAY_SECONDS)
+    return n_ok, n_falhas, motivos
+
+
+def _continua_depois(payload: dict, job_id, documento_id, o_que: str) -> None:
+    """Passou do tempo limite da tarefa: continua numa tarefa NOVA (o que ja foi
+    baixado e pulado). Depois de MAX_CONTINUACOES vezes, desiste com o motivo."""
+    n = int(payload.get("continuacao") or 0) + 1
+    erro = None
+    if n > config.MAX_CONTINUACOES:
+        erro = f"Passou do tempo limite da tarefa {config.MAX_CONTINUACOES} vezes seguidas baixando {o_que}"
+    else:
+        try:
+            fetch_dataset_mes.apply_async(args=[dict(payload, continuacao=n)],
+                                          task_id=_id_tarefa(job_id, "mes", documento_id, "cont", n))
+            log.warning("Documento %s: tempo da tarefa esgotado em %s — continua numa tarefa nova (%d/%d)",
+                        documento_id, o_que, n, config.MAX_CONTINUACOES)
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception:
+            log.exception("Falha ao enfileirar a continuacao de %s", documento_id)
+            erro = "Não consegui pôr na fila a continuação da coleta"
+    if erro:
+        with SessionLocal() as s:
+            _fecha_documento(s, documento_id, job_id, status_download=DownloadStatus.FAILED, erro=erro)
 
 
 def _stream_to_tmp(client: httpx.Client, url: str, tmp, sha) -> tuple[int, bytes, bool]:
@@ -637,14 +1085,14 @@ class _Cancelado(Exception):
     """O usuario cancelou o job no meio de uma coleta longa."""
 
 
-def _linhas_para_csv(linhas, tmp, job_id: uuid.UUID) -> tuple[int, int]:
+def _linhas_para_csv(linhas, tmp, job_id: uuid.UUID, documento_id=None) -> tuple[int, int]:
     """Grava `linhas` (dicts) como CSV UTF-8 com BOM no arquivo binario `tmp`.
 
     As colunas sao a UNIAO de todas as linhas, na ordem em que aparecem (um
     campo que so surge na linha 5.000 nao e mais descartado). Como o
     cabecalho so e conhecido no fim, as linhas passam antes por um arquivo
-    temporario (uma linha JSON cada). Cancelamento checado a cada 2000 linhas.
-    Devolve (total_de_linhas, total_de_colunas)."""
+    temporario (uma linha JSON cada). Cancelamento e atividade (batimento)
+    a cada 2000 linhas. Devolve (total_de_linhas, total_de_colunas)."""
     colunas: list[str] = []
     conhecidas: set[str] = set()
     total = 0
@@ -656,8 +1104,10 @@ def _linhas_para_csv(linhas, tmp, job_id: uuid.UUID) -> tuple[int, int]:
                 if k not in conhecidas:
                     conhecidas.add(k)
                     colunas.append(k)
-            if total % 2000 == 0 and _job_cancelado(job_id):
-                raise _Cancelado()
+            if total % 2000 == 0:
+                if _job_cancelado(job_id):
+                    raise _Cancelado()
+                _batimento(job_id, documento_id)
         if total == 0:
             return 0, 0
         brutas.seek(0)
@@ -700,6 +1150,16 @@ def _de_outra_tarefa(session, url: str, job_id: uuid.UUID) -> bool:
     return outro is not None and outro != job_id
 
 
+def _payload_download(url, job_id, secretaria_id, documento_id) -> dict:
+    return {"url": url, "job_id": str(job_id), "secretaria_id": str(secretaria_id),
+            "documento_id": str(documento_id)}
+
+
+def _payload_discover(url, job_id, secretaria_id, depth, force, max_depth, render=False) -> dict:
+    return {"url": url, "job_id": str(job_id), "secretaria_id": str(secretaria_id), "depth": depth,
+            "max_depth": max_depth, "render": render, "force": force}
+
+
 @celery.task(
     base=DeadLetterTask,
     bind=True,
@@ -716,9 +1176,13 @@ def discover_page(self, payload: dict):
     depth = int(payload.get("depth", 0))
     max_depth = int(payload.get("max_depth", config.DISCOVERY_MAX_DEPTH))
     force = bool(payload.get("force", False))
+    unidade = self.request.id
     if _job_cancelado(job_id):
         log.info("Job %s cancelado — descartando %s", job_id, url)
         return
+    if _ja_feita(job_id, unidade):
+        return  # reentrega: a pagina ja tinha sido lida e gravada
+    _batimento(job_id)
     log.info("Discovery %s (depth=%d/%d)", url, depth, max_depth)
 
     try:
@@ -728,7 +1192,7 @@ def discover_page(self, payload: dict):
         if 400 <= code < 500 and code not in (408, 429):
             log.warning("Pagina %d terminal: %s", code, url)
             with SessionLocal() as s:
-                finish_task_unit(s, job_id)
+                finish_task_unit(s, job_id, unidade)
             return
         raise
     with SessionLocal() as s:
@@ -739,10 +1203,13 @@ def discover_page(self, payload: dict):
     # sites montados por JavaScript: os arquivos do Drive ficam dentro dos .js
     docs += [normalize_url(u) for u in spa_js.documentos_do_drive(url, html)]
 
-    doc_payloads, page_payloads = [], []
-    ja_existiam = 0
+    filhos = []
+    n_docs = n_paginas = ja_existiam = 0
     with SessionLocal() as s:
-        for doc_url in docs:
+        if not _trava_job_ativo(s, job_id):
+            log.info("Job %s nao esta mais em andamento — nada gravado de %s", job_id, url)
+            return
+        for doc_url in dict.fromkeys(docs):
             doc_id = s.execute(
                 pg_insert(Documento)
                 .values(
@@ -756,10 +1223,14 @@ def discover_page(self, payload: dict):
             ).scalar_one_or_none()
             if doc_id is None and force:
                 # created_at = agora: senao o reconciliador ve o doc re-enfileirado
-                # como orfao antigo (>DOC_ORPHAN_HOURS) e o mata no meio da fila
+                # como orfao antigo (>DOC_ORPHAN_HOURS) e o mata no meio da fila.
+                # So o que e de OUTRO job e nao esta em andamento: o mesmo PDF citado
+                # por duas paginas deste job contava duas vezes (job nunca concluia)
                 doc_id = s.execute(
                     update(Documento)
-                    .where(Documento.url_origem == doc_url)
+                    .where(Documento.url_origem == doc_url,
+                           Documento.job_id.is_distinct_from(job_id),
+                           Documento.status_download != DownloadStatus.PENDING)
                     .values(job_id=job_id, status_download=DownloadStatus.PENDING,
                             created_at=func.now())
                     .returning(Documento.id)
@@ -769,18 +1240,20 @@ def discover_page(self, payload: dict):
                     ja_existiam += 1
                 continue
             _inc_pending(s, job_id)
-            doc_payloads.append((doc_url, doc_id))
+            n_docs += 1
+            filhos.append(_filho("download_document", _id_tarefa(job_id, "doc", doc_id),
+                                 _payload_download(doc_url, job_id, secretaria_id, doc_id), doc_id))
         if ja_existiam:
             s.execute(
                 update(ScrapingJob).where(ScrapingJob.id == job_id)
                 .values(ja_existiam=ScrapingJob.ja_existiam + ja_existiam)
             )
 
-        if doc_payloads:
+        if n_docs:
             s.execute(
                 update(ScrapingJob)
                 .where(ScrapingJob.id == job_id)
-                .values(total_pdfs_encontrados=ScrapingJob.total_pdfs_encontrados + len(doc_payloads))
+                .values(total_pdfs_encontrados=ScrapingJob.total_pdfs_encontrados + n_docs)
             )
 
         if depth < max_depth:
@@ -788,35 +1261,17 @@ def discover_page(self, payload: dict):
                 if not _claim_page(s, page_url, job_id, force):
                     continue
                 _inc_pending(s, job_id)
-                page_payloads.append(page_url)
+                n_paginas += 1
+                filhos.append(_filho("discover_page", _id_tarefa(job_id, "pag", _page_key(page_url)),
+                                     _payload_discover(page_url, job_id, secretaria_id, depth + 1, force,
+                                                       max_depth)))
 
         _marca_lida(s, url, job_id)  # a pagina foi lida agora
-        finish_task_unit(s, job_id)
-        s.commit()
+        # grava o resultado, as filhas a publicar e desconta esta unidade (commit)
+        finish_task_unit(s, job_id, unidade, filhos)
+    _publica_filhos(job_id, unidade, filhos)
 
-        for doc_url, doc_id in doc_payloads:
-            _enqueue_compensate(
-                s,
-                job_id,
-                lambda u=doc_url, d=doc_id: _enqueue_download(u, job_id, secretaria_id, d),
-                lambda u=doc_url: s.execute(
-                    update(Documento)
-                    .where(Documento.url_origem == u)
-                    .values(status_download=DownloadStatus.FAILED,
-                            erro="Não consegui pôr na fila de download")
-                ),
-            )
-        for page_url in page_payloads:
-            _enqueue_compensate(
-                s,
-                job_id,
-                lambda u=page_url: _enqueue_discover(
-                    u, job_id, secretaria_id, depth + 1, force, max_depth
-                ),
-                lambda: None,
-            )
-
-    log.info("Discovery %s -> %d pdfs, %d paginas", url, len(doc_payloads), len(page_payloads))
+    log.info("Discovery %s -> %d pdfs, %d paginas", url, n_docs, n_paginas)
     time.sleep(config.DISCOVERY_DELAY_SECONDS)
 
 
@@ -842,7 +1297,7 @@ def download_document(self, payload: dict):
         doc = s.get(Documento, documento_id)
         if doc is None:
             log.error("Documento %s nao encontrado", documento_id)
-            finish_task_unit(s, job_id)
+            finish_task_unit(s, job_id, self.request.id)
             return
         if doc.status_download == DownloadStatus.SUCCESS:
             # reentrega de uma task que ja concluiu: a pendencia ja foi descontada
@@ -862,6 +1317,7 @@ def download_document(self, payload: dict):
             else None
         )
         tam_anterior, baixado_em = doc.tamanho_bytes, doc.downloaded_at
+    _batimento(documento_id=documento_id, intervalo_s=0)  # comecou: nao e orfao
 
     # ---- atalhos: nao baixa de novo o que ja esta guardado ----
     if _ja_guardado(
@@ -1266,26 +1722,56 @@ def dispatch_dados_painel():
     return n
 
 
+def _reenvia_dead_letters_locais(limite: int = 200) -> int:
+    """Dead letters gravadas no banco quando o RabbitMQ estava fora do ar voltam
+    para a fila de erros (antes ficavam esquecidas na tabela)."""
+    n = 0
+    with SessionLocal() as s:
+        linhas = s.execute(select(DeadLetter).order_by(DeadLetter.id).limit(limite)).scalars().all()
+        for dl in linhas:
+            try:
+                payload = json.loads(dl.payload)
+            except ValueError:
+                payload = dl.payload
+            if not broker.send_to_dead({"task": dl.task, "payload": payload}, dl.reason):
+                break  # broker ainda fora: tenta na proxima rodada
+            s.delete(dl)
+            s.commit()
+            n += 1
+    return n
+
+
 @celery.task
 def reconcile_stalled():
     """Fecha as janelas de trabalho orfao que o contador de pending nao cobre:
 
-    - documentos PENDING antigos (task perdida entre commit e enqueue, ou
+    - documentos PENDING sem atividade (task perdida entre commit e enqueue, ou
       mensagem descartada) -> FAILED + decrementa o pending do job;
-    - jobs RUNNING antigos demais (unidades orfãs de pagina, sem linha em
+    - jobs RUNNING sem atividade (unidades orfas de pagina, sem linha em
       documento) -> FAILED, para nao ficarem zumbis no painel.
+
+    "Sem atividade" = nada aconteceu ha DOC_ORPHAN_HOURS/JOB_STALL_HOURS E as
+    filas estao vazias (com fila cheia o item pode so estar esperando a vez —
+    antes um Diario Oficial com milhares de PDFs na fila tinha documentos
+    marcados como perdidos no meio). Passado ORPHAN_MAX_HOURS, vale mesmo com
+    fila cheia; sem conseguir consultar as filas, so o teto vale.
     """
     now = datetime.now(timezone.utc)
     orphans = 0
     doc_cutoff = now - timedelta(hours=config.DOC_ORPHAN_HOURS)
     job_cutoff = now - timedelta(hours=config.JOB_STALL_HOURS)
+    teto = now - timedelta(hours=config.ORPHAN_MAX_HOURS)
+    filas = broker.queue_depths()
+    filas_vazias = all(filas.get(q, -1) == 0 for q in (config.Q_DISCOVERY, config.Q_DOWNLOAD))
+    doc_limite = doc_cutoff if filas_vazias else teto
+    job_limite = job_cutoff if filas_vazias else teto
 
     with SessionLocal() as s:
         rows = s.execute(
             select(Documento.id, Documento.job_id)
             .where(
                 Documento.status_download == DownloadStatus.PENDING,
-                Documento.created_at < doc_cutoff,
+                func.coalesce(Documento.atividade_em, Documento.created_at) < doc_limite,
             )
             .limit(500)
         ).all()
@@ -1307,31 +1793,43 @@ def reconcile_stalled():
 
     with SessionLocal() as s:
         # Zumbi = RUNNING ha mais de JOB_STALL_HOURS E sem NENHUMA atividade
-        # nesse periodo (documento criado/baixado, pagina navegada). Antes a
-        # idade bastava, e coletas longas legitimas (ex.: Diario Oficial desde
-        # 2008) eram marcadas FAILED no meio do trabalho.
+        # nesse periodo (documento criado/baixado/em andamento, pagina navegada,
+        # unidade concluida, andamento do envio ao Drive). Antes a idade
+        # bastava, e coletas longas legitimas (ex.: Diario Oficial desde 2008)
+        # eram marcadas FAILED no meio do trabalho.
         doc_recente = (
             select(Documento.id)
             .where(
                 Documento.job_id == ScrapingJob.id,
-                (Documento.created_at >= job_cutoff) | (Documento.downloaded_at >= job_cutoff),
+                (Documento.created_at >= job_limite) | (Documento.downloaded_at >= job_limite)
+                | (Documento.atividade_em >= job_limite),
             )
             .exists()
         )
         pagina_recente = (
             select(CrawledPage.url_hash)
-            .where(CrawledPage.job_id == ScrapingJob.id, CrawledPage.crawled_at >= job_cutoff)
+            .where(CrawledPage.job_id == ScrapingJob.id, CrawledPage.crawled_at >= job_limite)
+            .exists()
+        )
+        contador_recente = (
+            select(JobPending.job_id)
+            .where(JobPending.job_id == ScrapingJob.id, JobPending.atividade_em >= job_limite)
             .exists()
         )
         stalled = s.execute(
             update(ScrapingJob)
             .where(
                 ScrapingJob.status == JobStatus.RUNNING,
-                ScrapingJob.started_at < job_cutoff,
+                ScrapingJob.started_at < job_limite,
                 ~doc_recente,
                 ~pagina_recente,
+                ~contador_recente,
             )
-            .values(status=JobStatus.FAILED, completed_at=now)
+            .values(status=JobStatus.FAILED, completed_at=now,
+                    progresso_json=func.coalesce(
+                        ScrapingJob.progresso_json,
+                        json.dumps({"erro": "parou sem terminar (nenhuma atividade por muitas horas)"},
+                                   ensure_ascii=False)))
             .execution_options(synchronize_session=False)
         ).rowcount
         s.commit()
@@ -1342,12 +1840,27 @@ def reconcile_stalled():
         ).scalars().all()
         _conclui_se_drenou(s, *presas)
 
+    # faxina: marcadores de unidades e contagem de reentregas de jobs ja encerrados
+    velho = now - timedelta(days=7)
+    with SessionLocal() as s:
+        encerrados = select(ScrapingJob.id).where(ScrapingJob.status != JobStatus.RUNNING)
+        s.execute(delete(UnidadeFeita).where(UnidadeFeita.criada_em < velho,
+                                             UnidadeFeita.job_id.in_(encerrados)))
+        s.execute(delete(TarefaReentrega).where(TarefaReentrega.atualizada_em < velho))
+        s.commit()
+
+    reenviadas = 0
+    try:
+        reenviadas = _reenvia_dead_letters_locais()
+    except Exception:
+        log.exception("Falha ao reenviar dead letters locais")
+
     if orphans or stalled:
         log.warning(
-            "Reconcile: %d documentos orfaos -> FAILED, %d jobs zumbis -> FAILED",
-            orphans, stalled,
+            "Reconcile: %d documentos orfaos -> FAILED, %d jobs zumbis -> FAILED (filas: %s)",
+            orphans, stalled, filas,
         )
-    return {"orphans": orphans, "stalled_jobs": stalled}
+    return {"orphans": orphans, "stalled_jobs": stalled, "dead_letters_reenviadas": reenviadas}
 
 
 # ---------- folha de pagamento (API de dados abertos da transparencia) ----------
@@ -1408,6 +1921,24 @@ def start_dataset_job(
     return job
 
 
+MESES_RECENTES = 3  # "sem dados" desta janela e refeito mesmo sem 'recoletar'
+
+
+def _recorte_recente(recorte: dict, hoje: datetime | None = None) -> bool:
+    """O periodo termina nos ultimos MESES_RECENTES meses (ou depois), ou nao
+    tem periodo (retrato do momento): o orgao ainda pode publicar/atualizar."""
+    hoje = hoje or datetime.now(timezone.utc)
+    n = hoje.year * 12 + hoje.month - 1 - MESES_RECENTES
+    limite = (n // 12, n % 12 + 1)
+    if "ano_fim" in recorte:
+        fim = (int(recorte["ano_fim"]), int(recorte.get("mes_fim") or 12))
+    elif "ano" in recorte:
+        fim = (int(recorte["ano"]), int(recorte.get("mes") or 12))
+    else:
+        return True  # snapshot
+    return fim >= limite
+
+
 @celery.task(
     base=DeadLetterTask,
     bind=True,
@@ -1428,10 +1959,14 @@ def discover_dataset(self, payload: dict):
     force = bool(payload.get("force"))
     ini = (int(payload["ano_ini"]), int(payload["mes_ini"]))
     fim = (int(payload["ano_fim"]), int(payload["mes_fim"]))
+    unidade = self.request.id
 
     if _job_cancelado(job_id):
         log.info("Job %s cancelado — descoberta de %s descartada", job_id, dataset)
         return
+    if _ja_feita(job_id, unidade):
+        return  # reentrega: as unidades ja foram gravadas
+    _batimento(job_id)
 
     recortes = transparencia.build_recortes(spec, ini, fim)
 
@@ -1452,6 +1987,8 @@ def discover_dataset(self, payload: dict):
                 )
             }
             return [mapa.get(transparencia.orgao_slug(s), s) for s in sel]
+        except SoftTimeLimitExceeded:
+            raise
         except Exception:
             return list(sel)
 
@@ -1467,6 +2004,8 @@ def discover_dataset(self, payload: dict):
             continue
         try:
             orgs = spec.list_orgaos(recorte.get("ano", ini[0]), recorte.get("mes") or 0)
+        except SoftTimeLimitExceeded:
+            raise
         except Exception:
             orgs = []
         if orgs:
@@ -1479,8 +2018,11 @@ def discover_dataset(self, payload: dict):
         dataset, job_id, len(units), spec.granularity, ini, fim,
     )
 
-    new_units = []
+    filhos = []
     with SessionLocal() as s:
+        if not _trava_job_ativo(s, job_id):
+            log.info("Job %s nao esta mais em andamento — enumeracao de %s descartada", job_id, dataset)
+            return
         for recorte, orgao in units:
             url = transparencia.synthetic_url(dataset, recorte, orgao)
             doc_id = s.execute(
@@ -1495,13 +2037,17 @@ def discover_dataset(self, payload: dict):
                 .returning(Documento.id)
             ).scalar_one_or_none()
             if doc_id is None:
-                # ja coletada antes: com 'recoletar' refaz tudo; sem ele, refaz SO
-                # o que falhou (antes uma falha antiga ficava pulada para sempre).
-                # SUCCESS e SEM_DADOS continuam pulados.
-                # created_at = agora (ver discover_page): evita o reconciliador
-                refazer = Documento.url_origem == url
+                # ja coletada antes: com 'recoletar' refaz tudo; sem ele, refaz o
+                # que falhou e o "sem dados" de periodo recente/sem periodo (o
+                # orgao pode publicar depois; antes ficava pulado para sempre).
+                # Nunca reassume unidade em andamento (de outro job): contaria
+                # duas vezes. created_at = agora (ver discover_page).
+                refazer = (Documento.url_origem == url) & (Documento.status_download != DownloadStatus.PENDING)
                 if not force:
-                    refazer = refazer & (Documento.status_download == DownloadStatus.FAILED)
+                    situacoes = [DownloadStatus.FAILED]
+                    if _recorte_recente(recorte):
+                        situacoes.append(DownloadStatus.SEM_DADOS)
+                    refazer = refazer & Documento.status_download.in_(situacoes)
                 doc_id = s.execute(
                     update(Documento)
                     .where(refazer)
@@ -1512,34 +2058,21 @@ def discover_dataset(self, payload: dict):
             if doc_id is None:
                 continue
             _inc_pending(s, job_id)
-            new_units.append((doc_id, recorte, orgao))
+            filhos.append(_filho(
+                "fetch_dataset_mes", _id_tarefa(job_id, "mes", doc_id),
+                {"documento_id": str(doc_id), "job_id": str(job_id),
+                 "dataset": dataset, "recorte": recorte, "orgao": orgao},
+                doc_id,
+            ))
 
-        if new_units:
+        if filhos:
             s.execute(
                 update(ScrapingJob)
                 .where(ScrapingJob.id == job_id)
-                .values(total_pdfs_encontrados=ScrapingJob.total_pdfs_encontrados + len(new_units))
+                .values(total_pdfs_encontrados=ScrapingJob.total_pdfs_encontrados + len(filhos))
             )
-        finish_task_unit(s, job_id)
-        s.commit()
-
-        for doc_id, recorte, orgao in new_units:
-            _enqueue_compensate(
-                s,
-                job_id,
-                lambda d=doc_id, r=recorte, o=orgao: fetch_dataset_mes.apply_async(
-                    args=[{
-                        "documento_id": str(d), "job_id": str(job_id),
-                        "dataset": dataset, "recorte": r, "orgao": o,
-                    }]
-                ),
-                lambda d=doc_id: s.execute(
-                    update(Documento)
-                    .where(Documento.id == d)
-                    .values(status_download=DownloadStatus.FAILED,
-                            erro="Não consegui pôr na fila de download")
-                ),
-            )
+        finish_task_unit(s, job_id, unidade, filhos)
+    _publica_filhos(job_id, unidade, filhos)
 
 
 @celery.task(
@@ -1568,54 +2101,65 @@ def fetch_dataset_mes(self, payload: dict):
         log.info("Job %s cancelado — coleta %s %s descartada", job_id, dataset, rotulo)
         return
 
-    # Documentos PDF por orgao (datasets que publicam anexos — ex.:
-    # termo/plano de trabalho dos convenios). Independe do dedup do CSV —
-    # roda antes, pois cada doc vai pra <SIGLA>/<dataset>/documentos/.
-    if spec.iter_docs:
-        n_ok, seen = 0, {}
-        for d in spec.iter_docs(recorte, siglas):
-            # loop longo (centenas de PDFs, horas): cancelar no painel para aqui
-            if _job_cancelado(job_id):
-                log.info("Job %s cancelado durante os documentos de %s %s", job_id, dataset, rotulo)
-                return
-            # ate 3 tentativas: o servidor as vezes fecha a conexao no meio
-            # do PDF; sem retry o doc ficava faltando e o progresso em 99,9%.
-            for tentativa in range(1, 4):
-                try:
-                    if _baixa_doc_pdf(dataset, d, seen):
-                        n_ok += 1
-                    break
-                except Exception:
-                    if tentativa == 3:
-                        log.exception("Doc %s falhou apos 3 tentativas", d.get("url"))
-                    else:
-                        log.warning("Doc %s falhou (tentativa %d/3); repetindo", d.get("url"), tentativa)
-                        time.sleep(config.DOWNLOAD_DELAY_SECONDS * tentativa * 2)
-            time.sleep(config.DOWNLOAD_DELAY_SECONDS)
-        log.info("%s %s: %d documentos baixados", dataset, rotulo, n_ok)
-
     with SessionLocal() as s:
         doc = s.get(Documento, documento_id)
         if doc is None:
-            finish_task_unit(s, job_id)
+            finish_task_unit(s, job_id, self.request.id)
             return
         if doc.status_download == DownloadStatus.SUCCESS:
             _conclui_se_drenou(s, job_id)
             return  # reentrega de task ja concluida: pendencia ja descontada
         hash_anterior, caminho_anterior = doc.hash_sha256, doc.minio_path
+    _batimento(documento_id=documento_id, intervalo_s=0)  # comecou: nao e orfao
+    inicio = time.monotonic()
 
-    def _mark(status: DownloadStatus):
+    # Anexos por orgao (datasets que publicam documentos — ex.: termo/plano de
+    # trabalho dos convenios, editais do PNCP). Independe do dedup do CSV —
+    # roda antes, pois cada um vai pra <SIGLA>/<dataset>/documentos/.
+    falhas = list(payload.get("falhas_anexos") or [])
+    n_falhas = int(payload.get("n_falhas_anexos") or 0)
+    if spec.iter_docs and not payload.get("anexos_feitos"):
+        try:
+            n_ok, n_falhas, falhas = _baixa_anexos(spec, dataset, recorte, siglas, job_id, documento_id)
+        except _Cancelado:
+            log.info("Job %s cancelado durante os documentos de %s %s", job_id, dataset, rotulo)
+            return
+        except SoftTimeLimitExceeded:
+            _continua_depois(payload, job_id, documento_id, "os documentos")
+            return
+        log.info("%s %s: %d documentos baixados, %d falha(s)", dataset, rotulo, n_ok, n_falhas)
+        if time.monotonic() - inicio > config.TAREFA_LIMITE_BRANDO_S / 2:
+            # os anexos levaram muito tempo: o CSV vai para uma tarefa nova, com o
+            # tempo inteiro (senao estouraria o limite no meio)
+            _continua_depois(dict(payload, anexos_feitos=True, falhas_anexos=falhas, n_falhas_anexos=n_falhas),
+                             job_id, documento_id, "o CSV")
+            return
+    erro_anexos = (
+        f"{n_falhas} documento(s) anexo(s) não baixado(s): " + "; ".join(falhas[:3])
+        if n_falhas else None
+    )
+
+    def _mark(status: DownloadStatus, erro=None):
         with SessionLocal() as s:
-            _fecha_documento(s, documento_id, job_id, status_download=status)
+            _fecha_documento(s, documento_id, job_id, status_download=status, erro=erro)
 
     with tempfile.SpooledTemporaryFile(max_size=SPOOL_MAX_BYTES) as tmp:
         try:
-            total_rows, _ = _linhas_para_csv(spec.iter_rows(recorte, siglas), tmp, job_id)
+            total_rows, _ = _linhas_para_csv(spec.iter_rows(recorte, siglas), tmp, job_id, documento_id)
         except _Cancelado:
             log.info("Job %s cancelado durante a coleta de %s %s", job_id, dataset, rotulo)
             return
+        except SoftTimeLimitExceeded:
+            log.error("%s %s: passou do tempo limite montando o CSV", dataset, rotulo)
+            _mark(DownloadStatus.FAILED,
+                  f"Passou do tempo limite da tarefa ({config.TAREFA_LIMITE_BRANDO_S // 60} min) montando a "
+                  "planilha — colete o período em partes menores")
+            return
 
         if total_rows == 0:
+            if erro_anexos:
+                _mark(DownloadStatus.FAILED, erro_anexos)
+                return
             # nao e erro: o orgao simplesmente nao publicou nada no periodo
             _mark(DownloadStatus.SEM_DADOS)
             log.info("%s %s sem dados publicados", dataset, rotulo)
@@ -1639,6 +2183,10 @@ def fetch_dataset_mes(self, payload: dict):
             status_download=DownloadStatus.SUCCESS,
             downloaded_at=datetime.now(timezone.utc),
         )
+        if erro_anexos:
+            # a planilha e gravada, mas a unidade fica como falha (com o motivo)
+            # para os anexos que faltaram serem buscados de novo
+            fechar.update(status_download=DownloadStatus.FAILED, erro=erro_anexos)
         if hash_anterior == digest and caminho_anterior == path:
             # re-coleta (force) com conteudo igual: o arquivo ja esta la
             with SessionLocal() as s:
@@ -1700,10 +2248,13 @@ def start_coleta_job(session, secretaria) -> ScrapingJob:
     return job
 
 
-def _coleta_de_arquivos(job_id: uuid.UUID, secretaria_id: uuid.UUID, sigla: str, cfg) -> None:
+def _coleta_de_arquivos(job_id: uuid.UUID, secretaria_id: uuid.UUID, sigla: str, cfg,
+                        unidade: str | None = None) -> None:
     """Modo 'arquivos' de uma fonte de coleta: le a lista (JSON, paginada) e poe cada
     arquivo citado (Drive / planilha do Google / arquivo do proprio portal) na fila de
     download, como se um robo de PDFs o tivesse achado. Nao gera CSV."""
+    if _ja_feita(job_id, unidade):
+        return  # reentrega: a lista ja foi lida e gravada
     try:
         urls = coleta.urls_de_arquivos(
             coleta.buscar_linhas(cfg, pausa=config.DISCOVERY_DELAY_SECONDS), cfg.url
@@ -1712,22 +2263,26 @@ def _coleta_de_arquivos(job_id: uuid.UUID, secretaria_id: uuid.UUID, sigla: str,
         code = exc.response.status_code
         if 400 <= code < 500 and code not in (408, 429):
             log.warning("Coleta %s: HTTP %d em %s", sigla, code, exc.request.url)
-            with SessionLocal() as s:
-                finish_task_unit(s, job_id)
+            _falha_da_lista(job_id, unidade, f"o site respondeu HTTP {code}")
             return
         raise
     except ValueError as exc:  # caminho inexistente (JSONDecodeError sobe p/ retry)
         if isinstance(exc, json.JSONDecodeError):
             raise
         log.warning("Coleta %s: %s", sigla, exc)
-        with SessionLocal() as s:
-            finish_task_unit(s, job_id)
+        _falha_da_lista(job_id, unidade, str(exc))
+        return
+    except SoftTimeLimitExceeded:
+        _falha_da_lista(job_id, unidade, "a leitura da lista passou do tempo limite da tarefa — "
+                                         "reduza o máximo de páginas")
         return
 
-    novos, ja = [], 0
+    filhos, ja = [], 0
     with SessionLocal() as s:
-        for u in urls:
-            u = normalize_url(u)
+        if not _trava_job_ativo(s, job_id):
+            log.info("Job %s nao esta mais em andamento — lista de %s descartada", job_id, sigla)
+            return
+        for u in dict.fromkeys(normalize_url(x) for x in urls):
             doc_id = s.execute(
                 pg_insert(Documento)
                 .values(secretaria_id=secretaria_id, job_id=job_id, url_origem=u,
@@ -1740,24 +2295,23 @@ def _coleta_de_arquivos(job_id: uuid.UUID, secretaria_id: uuid.UUID, sigla: str,
                     ja += 1
                 continue  # ja temos (ou ja esta na fila): nao baixa de novo
             _inc_pending(s, job_id)
-            novos.append((u, doc_id))
+            filhos.append(_filho("download_document", _id_tarefa(job_id, "doc", doc_id),
+                                 _payload_download(u, job_id, secretaria_id, doc_id), doc_id))
         s.execute(
             update(ScrapingJob).where(ScrapingJob.id == job_id)
-            .values(total_pdfs_encontrados=len(novos), ja_existiam=ja)
+            .values(total_pdfs_encontrados=len(filhos), ja_existiam=ja)
         )
-        finish_task_unit(s, job_id)  # a propria leitura da lista terminou
-        s.commit()
-        for u, doc_id in novos:
-            _enqueue_compensate(
-                s, job_id,
-                lambda u=u, d=doc_id: _enqueue_download(u, job_id, secretaria_id, d),
-                lambda u=u: s.execute(
-                    update(Documento).where(Documento.url_origem == u)
-                    .values(status_download=DownloadStatus.FAILED,
-                            erro="Não consegui pôr na fila de download")
-                ),
-            )
-    log.info("Coleta %s: %d arquivos na lista, %d novos", sigla, len(urls), len(novos))
+        finish_task_unit(s, job_id, unidade, filhos)  # a propria leitura da lista terminou
+    _publica_filhos(job_id, unidade, filhos)
+    log.info("Coleta %s: %d arquivos na lista, %d novos", sigla, len(urls), len(filhos))
+
+
+def _falha_da_lista(job_id, unidade, motivo: str) -> None:
+    """A lista de arquivos nao pode ser lida: fecha a unidade e, sem nenhum
+    arquivo no job, o job fica como falha com o motivo (antes: 'concluido')."""
+    with SessionLocal() as s:
+        finish_task_unit(s, job_id, unidade)
+    _falha_da_raiz(job_id, motivo)
 
 
 @celery.task(
@@ -1782,16 +2336,17 @@ def coletar_fonte(self, payload: dict):
         sec = s.get(Secretaria, secretaria_id)
         if sec is None or not sec.coleta:
             log.error("Fonte %s sem configuracao de coleta", secretaria_id)
-            finish_task_unit(s, job_id)
+            finish_task_unit(s, job_id, self.request.id)
             return
         sigla, cfg = sec.sigla, coleta.ColetaConfig(**sec.coleta)
         s.execute(
             update(ScrapingJob).where(ScrapingJob.id == job_id).values(total_pdfs_encontrados=1)
         )
         s.commit()
+    _batimento(job_id, intervalo_s=0)
 
     if cfg.modo == "arquivos":
-        return _coleta_de_arquivos(job_id, secretaria_id, sigla, cfg)
+        return _coleta_de_arquivos(job_id, secretaria_id, sigla, cfg, self.request.id)
 
     agora = datetime.now(timezone.utc)
     url_origem = f"coleta://{sigla}/{job_id}"
@@ -1814,6 +2369,7 @@ def coletar_fonte(self, payload: dict):
         log.warning("Coleta %s falhou: %s", sigla, motivo)
         with SessionLocal() as s:
             _registra(s, status_download=DownloadStatus.FAILED, erro=motivo[:500])
+        _falha_da_raiz(job_id, motivo[:500])  # o job aparece como falha, com o motivo
 
     with tempfile.SpooledTemporaryFile(max_size=SPOOL_MAX_BYTES) as tmp:
         try:
@@ -1823,6 +2379,9 @@ def coletar_fonte(self, payload: dict):
         except _Cancelado:
             log.info("Job %s cancelado durante a coleta", job_id)
             return
+        except SoftTimeLimitExceeded:
+            return _falha(f"A coleta passou do tempo limite da tarefa ({config.TAREFA_LIMITE_BRANDO_S // 60} min) "
+                          "— reduza o máximo de páginas da fonte")
         except httpx.HTTPStatusError as exc:
             code = exc.response.status_code
             if 400 <= code < 500 and code not in (408, 429):
@@ -1881,6 +2440,31 @@ def _job_encerrado(job_id) -> bool:
     return st is not None and st != JobStatus.RUNNING
 
 
+def _reenvia_morta(task_name: str, payload: dict) -> None:
+    """Republica uma tarefa da fila de erros numa tarefa NOVA. Unidade sem
+    documento (pagina, enumeracao) de um job em andamento volta a contar no
+    job: a morte dela ja tinha sido descontada, e a tarefa nova desconta de
+    novo ao terminar (antes o job concluia com a pagina ainda rodando)."""
+    tid = str(uuid.uuid4())
+    jid = None
+    if payload.get("job_id") and not payload.get("documento_id"):
+        try:
+            jid = _uuid(payload["job_id"])
+        except (ValueError, TypeError, AttributeError):
+            jid = None
+    if jid is not None:
+        with SessionLocal() as s:
+            _inc_pending(s, jid)
+            s.commit()
+    try:
+        celery.send_task(task_name, args=[payload], task_id=tid)
+    except Exception:
+        if jid is not None:
+            with SessionLocal() as s:
+                finish_task_unit(s, jid, tid)
+        raise
+
+
 def requeue_dead_letters(limit: int = 100, pular_documentos: bool = False) -> int:
     """Consome a q.dead e republica na fila original (novo ciclo de retries).
 
@@ -1902,6 +2486,12 @@ def requeue_dead_letters(limit: int = 100, pular_documentos: bool = False) -> in
                 break
             try:
                 msg = json.loads(body)
+                if not isinstance(msg, dict):
+                    # lista/texto solto: antes quebrava aqui, voltava para o inicio da
+                    # fila e travava o reprocessamento de todas as outras para sempre
+                    ch.basic_nack(delivery_tag=method.delivery_tag, requeue=False)
+                    log.warning("Dead letter descartada (formato desconhecido): %.200r", body)
+                    continue
                 # Formato gravado por send_to_dead: {"payload": {"task": nome,
                 # "payload": {...}}, "reason": "..."}
                 inner = msg.get("payload")
@@ -1922,7 +2512,7 @@ def requeue_dead_letters(limit: int = 100, pular_documentos: bool = False) -> in
                         descartadas += 1
                         continue
                 if task_name in DEAD_REQUEUEABLE and isinstance(payload, dict):
-                    celery.send_task(task_name, args=[payload])
+                    _reenvia_morta(task_name, payload)
                     ch.basic_ack(delivery_tag=method.delivery_tag)
                     requeued += 1
                 else:
@@ -2144,6 +2734,8 @@ def _grava_progresso(job_id, **dados) -> None:
     with SessionLocal() as s:
         s.execute(update(ScrapingJob).where(ScrapingJob.id == job_id)
                   .values(progresso_json=json.dumps(dados, ensure_ascii=False)))
+        # atividade: um envio longo (dias) nao e tratado como parado
+        s.execute(update(JobPending).where(JobPending.job_id == job_id).values(atividade_em=func.now()))
         s.commit()
 
 
@@ -2159,7 +2751,14 @@ def start_envio_drive(session, pasta_id: str, subpasta: str = "") -> ScrapingJob
     return job
 
 
-@celery.task(bind=True)
+DRIVE_LIMITE_S = 7 * 24 * 3600  # um envio inicial grande leva dias
+
+
+# acks_late=False: a mensagem e confirmada ao comecar. Um envio de horas passava
+# do consumer_timeout (4 h) do RabbitMQ, a mensagem voltava a fila e o envio
+# recomecava para sempre. Se o worker cair no meio, o reconciliador marca a
+# tarefa como falha (sem atividade) e basta mandar de novo (so envia o que falta).
+@celery.task(bind=True, acks_late=False, soft_time_limit=DRIVE_LIMITE_S, time_limit=DRIVE_LIMITE_S + 120)
 def enviar_drive(self, payload: dict):
     """Copia a pasta de arquivos (ou uma subpasta) para a pasta do Drive. So envia
     o que ainda nao esta la; andamento lido das estatisticas do rclone."""
@@ -2195,25 +2794,35 @@ def enviar_drive(self, payload: dict):
     except OSError as exc:
         _encerra_drive(job_id, False, {**prog, "fase": "falhou", "erro": f"rclone não encontrado: {exc}"})
         return
-    for linha in proc.stderr:
-        try:
-            ev = json.loads(linha)
-        except json.JSONDecodeError:
-            continue
-        st = ev.get("stats")
-        if isinstance(st, dict):
-            prog.update(
-                fase="enviando" if st.get("totalTransfers") else "verificando",
-                feitos=st.get("transfers", 0), total=st.get("totalTransfers", 0),
-                verificados=st.get("checks", 0), bytes=st.get("bytes", 0),
-                total_bytes=st.get("totalBytes", 0), erros=st.get("errors", 0),
-            )
-            _grava_progresso(job_id, **prog)
-            if _job_cancelado(job_id):
-                cancelado = True
-                proc.terminate()
-        elif ev.get("level") in ("error", "critical"):
-            ultimo_erro = str(ev.get("msg", ""))[:300]
+    try:
+        for linha in proc.stderr:
+            try:
+                ev = json.loads(linha)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(ev, dict):
+                continue
+            st = ev.get("stats")
+            if isinstance(st, dict):
+                prog.update(
+                    fase="enviando" if st.get("totalTransfers") else "verificando",
+                    feitos=st.get("transfers", 0), total=st.get("totalTransfers", 0),
+                    verificados=st.get("checks", 0), bytes=st.get("bytes", 0),
+                    total_bytes=st.get("totalBytes", 0), erros=st.get("errors", 0),
+                )
+                _grava_progresso(job_id, **prog)
+                if _job_cancelado(job_id):
+                    cancelado = True
+                    proc.terminate()
+            elif ev.get("level") in ("error", "critical"):
+                ultimo_erro = str(ev.get("msg", ""))[:300]
+    except SoftTimeLimitExceeded:
+        proc.terminate()
+        proc.wait()
+        _encerra_drive(job_id, False, {**prog, "fase": "falhou",
+                                       "erro": "O envio passou do limite de 7 dias — mande de novo para continuar "
+                                               "(só envia o que falta)"})
+        return
     rc = proc.wait()
     if cancelado:
         return
@@ -2229,7 +2838,7 @@ def _encerra_drive(job_id, ok: bool, prog: dict) -> None:
     _grava_progresso(job_id, **prog)
     with SessionLocal() as s:
         if ok:
-            finish_task_unit(s, job_id)
+            finish_task_unit(s, job_id, "drive")  # unidade unica do job: nao desconta duas vezes
         else:
             s.execute(update(ScrapingJob).where(ScrapingJob.id == job_id, ScrapingJob.status == JobStatus.RUNNING)
                       .values(status=JobStatus.FAILED, completed_at=datetime.now(timezone.utc)))

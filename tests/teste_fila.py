@@ -16,7 +16,7 @@ def check(cond, msg):
 
 
 init_db()
-tasks.discover_dataset.apply_async = lambda args: None  # sem broker: so o job e criado
+tasks.discover_dataset.apply_async = lambda args, **kw: None  # sem broker: so o job e criado
 routers.avancar_fila.apply_async = lambda: None
 
 

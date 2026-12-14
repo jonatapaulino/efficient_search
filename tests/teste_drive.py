@@ -53,7 +53,7 @@ if os.name == "nt":  # Windows nao executa o script direto: um .cmd chama o Pyth
         f.write(f'@"{sys.executable}" "{script}" %*\n')
 config.RCLONE_BIN = falso
 os.environ["RCLONE_ARGS_OUT"] = os.path.join(pasta, "args.json")
-tasks.enviar_drive.apply_async = lambda args: None  # a task roda abaixo, de forma direta
+tasks.enviar_drive.apply_async = lambda args, **kw: None  # a task roda abaixo, de forma direta
 
 storage.salvar_bytes(b"%PDF-1 x", "SESPA/folha/2025-01/a.csv")
 storage.salvar_bytes(b"segredo", ".drive/teste.txt")  # oculto: nao pode ir pro Drive

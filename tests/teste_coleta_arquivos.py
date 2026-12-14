@@ -43,7 +43,7 @@ check(coleta.ColetaConfig(url="https://x.pa.gov.br/a", modo="arquivos").modo == 
 # --- a task: insere os documentos, enfileira e fecha o job quando a fila drena ---
 init_db()
 enfileirados = []
-tasks.download_document.apply_async = lambda args: enfileirados.append(args[0]["url"])
+tasks.download_document.apply_async = lambda args, **kw: enfileirados.append(args[0]["url"])
 coleta.buscar_linhas = lambda cfg, pausa=0: iter(LISTA)
 
 with SessionLocal() as s:

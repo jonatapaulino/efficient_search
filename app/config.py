@@ -98,7 +98,26 @@ CRAWL_DEDUP_HOURS = _int("CRAWL_DEDUP_HOURS", 20)
 # mais velhos que estes limites sao marcados FAILED (orfãos/zumbis)
 DOC_ORPHAN_HOURS = _int("DOC_ORPHAN_HOURS", 8)
 JOB_STALL_HOURS = _int("JOB_STALL_HOURS", 24)
+# ... mas so quando as filas estao vazias (senao o documento pode estar so
+# esperando a vez). Acima deste teto, vale mesmo com fila cheia.
+ORPHAN_MAX_HOURS = _int("ORPHAN_MAX_HOURS", 72)
 RECONCILE_CRON = os.getenv("RECONCILE_CRON", "*/30 * * * *")
+
+# Tempo maximo de uma tarefa. Abaixo das 4 h do consumer_timeout do RabbitMQ
+# (docker-compose): passando dele, o RabbitMQ devolvia a mensagem a fila e a
+# tarefa recomecava do zero, para sempre. Brando: a tarefa fecha o que faz
+# (ou continua numa tarefa nova); rigido: o processo e encerrado.
+TAREFA_LIMITE_BRANDO_S = _int("TAREFA_LIMITE_BRANDO_S", 3 * 3600 + 30 * 60)
+TAREFA_LIMITE_S = _int("TAREFA_LIMITE_S", 3 * 3600 + 50 * 60)
+# Coleta com anexos que passa do limite continua numa tarefa nova (os arquivos
+# ja baixados sao pulados) — no maximo este numero de vezes
+MAX_CONTINUACOES = _int("MAX_CONTINUACOES", 20)
+# Mensagem que derruba o worker (falta de memoria...) volta a fila; depois de
+# tantas voltas vai para a fila de erros em vez de travar o worker para sempre
+MAX_REENTREGAS = _int("MAX_REENTREGAS", 5)
+# Maior anexo aceito (documentos das contratacoes/convenios): acima disso o
+# anexo conta como falha com o motivo, em vez de encher a memoria/disco
+ANEXO_MAX_BYTES = _int("ANEXO_MAX_BYTES", 1024 * 1024 * 1024)
 
 # Crawl diario das secretarias cadastradas (Beat). Desligue para rodar so as
 # coletas automaticas de dados abertos abaixo.

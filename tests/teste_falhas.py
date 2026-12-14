@@ -31,7 +31,7 @@ for url, esperado in casos.items():
 
 # ---------- cenario: falhas de varios tipos ----------
 enviados = []
-tasks.celery.send_task = lambda nome, args: enviados.append((nome, args[0]))
+tasks.celery.send_task = lambda nome, args, **kw: enviados.append((nome, args[0]))
 tasks.requeue_dead_letters = lambda **kw: 0
 routers.requeue_dead_letters = lambda **kw: 0
 

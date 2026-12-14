@@ -7,6 +7,8 @@ import threading
 import uuid
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy import update
+
 from app import tasks, transparencia
 from app.database import SessionLocal, init_db
 from app.models import Documento, DownloadStatus, JobPending, JobStatus, ScrapingJob, Secretaria
@@ -129,7 +131,7 @@ tasks._cabecalho_remoto = orig
 
 # 3. dados abertos: sem 'recoletar', refaz so o que falhou
 enfileirados = []
-tasks.fetch_dataset_mes.apply_async = lambda args: enfileirados.append(args[0]["orgao"])
+tasks.fetch_dataset_mes.apply_async = lambda args, **kw: enfileirados.append(args[0]["orgao"])
 transparencia.DATASETS["teste3"] = transparencia.DatasetSpec(
     "teste3", "snapshot", lambda: [], lambda a, m: [], lambda r, s: iter([]))
 with SessionLocal() as s:
@@ -142,11 +144,26 @@ with SessionLocal() as s:
 pl = {"job_id": str(j_id), "secretaria_id": str(t_id), "dataset": "teste3", "ano_ini": 2019, "mes_ini": 1,
       "ano_fim": 2025, "mes_fim": 12, "orgaos": ["OK", "FALHOU", "VAZIO", "NOVO"], "force": False}
 tasks.discover_dataset.run(pl)
-check(sorted(enfileirados) == ["FALHOU", "NOVO"], f"sem recoletar: refaz falha + novo, pula ok/sem dados -> {sorted(enfileirados)}")
-enfileirados.clear()
-with SessionLocal() as s:
-    j = ScrapingJob(secretaria_id=t_id, status=JobStatus.RUNNING, tipo="teste3"); s.add(j); s.flush()
-    s.add(JobPending(job_id=j.id, pending=1)); s.commit(); pl["job_id"] = str(j.id)
+# retrato (sem periodo): o "sem dados" tambem e refeito — o orgao pode ter publicado depois
+check(sorted(enfileirados) == ["FALHOU", "NOVO", "VAZIO"],
+      f"sem recoletar: refaz falha + novo + sem dados de retrato, pula ok -> {sorted(enfileirados)}")
+def nova_tarefa():
+    enfileirados.clear()
+    with SessionLocal() as s:
+        j = ScrapingJob(secretaria_id=t_id, status=JobStatus.RUNNING, tipo="teste3"); s.add(j); s.flush()
+        s.add(JobPending(job_id=j.id, pending=1)); s.commit(); pl["job_id"] = str(j.id)
+
+
+nova_tarefa()
+tasks.discover_dataset.run({**pl, "force": True})
+check(sorted(enfileirados) == ["OK"],
+      f"com recoletar: unidade ainda em andamento noutra tarefa nao e reassumida (contaria 2x) -> {sorted(enfileirados)}")
+with SessionLocal() as s:  # as tarefas anteriores terminam
+    s.execute(update(Documento).where(Documento.url_origem.like("transparencia://teste3/%"),
+                                      Documento.status_download == DownloadStatus.PENDING)
+              .values(status_download=DownloadStatus.SUCCESS))
+    s.commit()
+nova_tarefa()
 tasks.discover_dataset.run({**pl, "force": True})
 check(sorted(enfileirados) == ["FALHOU", "NOVO", "OK", "VAZIO"], f"com recoletar: refaz tudo -> {sorted(enfileirados)}")
 
