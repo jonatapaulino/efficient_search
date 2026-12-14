@@ -600,9 +600,9 @@ def testar_coleta(cfg: coleta.ColetaConfig, fonte: Optional[uuid.UUID] = None,
 
 def _sem_token(texto: str) -> str:
     """Tira o token do Chrome headless (vai na URL do servico) das mensagens."""
-    import re
+    from app import http_client
 
-    return re.sub(r"(?i)([?&]token=)[^&\s'\"]+", r"\1***", texto)
+    return http_client.sem_token(texto)
 
 
 def _erro_legivel(exc: Exception) -> str:

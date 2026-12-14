@@ -1,5 +1,6 @@
 import logging
 import random
+import re
 
 import httpx
 
@@ -55,19 +56,20 @@ def _texto_grande(limite: int, url) -> str:
             f"página grande demais para ler")
 
 
-def le_com_teto(resp: httpx.Response, limite: int | None = None) -> bytes:
+def le_com_teto(resp: httpx.Response, limite: int | None = None, url: str | None = None) -> bytes:
     """Corpo da resposta (aberta com client.stream) ate `limite` bytes; passou
     -> RespostaGrande, sem ler o resto (antes uma pagina sem fim enchia a
-    memoria do worker/da API)."""
+    memoria do worker/da API). `url`: a mostrada na mensagem (padrao: a do
+    pedido)."""
     limite = limite or config.RESPOSTA_MAX_BYTES
     dito = resp.headers.get("content-length", "")
     if dito.isdigit() and int(dito) > limite:
-        raise RespostaGrande(_texto_grande(limite, resp.url))
+        raise RespostaGrande(_texto_grande(limite, url or resp.url))
     partes, total = [], 0
     for bloco in resp.iter_bytes():
         total += len(bloco)
         if total > limite:
-            raise RespostaGrande(_texto_grande(limite, resp.url))
+            raise RespostaGrande(_texto_grande(limite, url or resp.url))
         partes.append(bloco)
     return b"".join(partes)
 
@@ -127,12 +129,36 @@ def fetch_html(url: str, force_render: bool = False) -> str:
     return render(url)
 
 
+def sem_token(texto_: str) -> str:
+    """Tira o token do Chrome headless (vai na URL do servico) de um texto."""
+    texto_ = re.sub(r"(?i)([?&]token=)[^&\s'\"]+", r"\1***", texto_)
+    tok = config.BROWSERLESS_TOKEN
+    return texto_.replace(tok, "***") if tok and len(tok) >= 4 else texto_
+
+
+def _pedido_sem_token(pedido: httpx.Request) -> httpx.Request:
+    return httpx.Request(pedido.method, sem_token(str(pedido.url)))
+
+
 def render(url: str) -> str:
     """Consome o Browserless (headless Chrome) para renderizar a pagina. O
     destino e conferido antes (rede.checa_url), e os pedidos que a pagina faz
     dentro do Chrome para enderecos internos sao recusados
-    (rejectRequestPattern)."""
+    (rejectRequestPattern). Erro do httpx sobe SEM o token do servico (antes a
+    URL com ?token= ia para o log do worker e para o motivo da falha)."""
     rede.checa_url(url)
+    try:
+        return _render(url)
+    except httpx.HTTPStatusError as e:
+        pedido = _pedido_sem_token(e.request)
+        raise httpx.HTTPStatusError(
+            sem_token(str(e)), request=pedido, response=httpx.Response(e.response.status_code, request=pedido),
+        ) from None
+    except httpx.RequestError as e:
+        raise type(e)(sem_token(str(e)), request=_pedido_sem_token(e.request)) from None
+
+
+def _render(url: str) -> str:
     endpoint = f"{config.BROWSERLESS_URL}/content?token={config.BROWSERLESS_TOKEN}"
     corpo_pedido = {"url": url, "gotoOptions": {"waitUntil": "networkidle2"},
                     "rejectRequestPattern": rede.padroes_chrome()}
@@ -147,5 +173,5 @@ def render(url: str) -> str:
                     corpo_pedido.pop("rejectRequestPattern")
                     continue
                 resp.raise_for_status()
-                return texto(resp, le_com_teto(resp))
+                return texto(resp, le_com_teto(resp, url=url))
     raise RuntimeError("Browserless recusou o pedido")  # nao chega aqui
