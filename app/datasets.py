@@ -8,83 +8,98 @@ Padrao observado nas APIs tematicas (Spring Boot):
 Cada dataset expoe: list_periods(), list_orgaos(ano, mes), iter_rows(recorte, siglas).
 `recorte` = {"ano","mes"} | {"ano"} | {"ano_ini","mes_ini","ano_fim","mes_fim"} | {}.
 Sigla e a chave de filtro de orgao — onde a API nao tem sigla no row,
-filtramos pelo nome completo do orgao."""
+filtramos pelo nome completo do orgao.
+
+Erro ou resposta fora do formato nunca vira "sem dados" (ver coletores_comum):
+envelope sem a lista, pagina vazia antes do total, data em formato
+desconhecido e resposta no limite exato pedido sobem como RespostaInvalida."""
 
 import logging
+import os
 import re
 import time
 from datetime import datetime
 from typing import Iterator, Optional
 from urllib.parse import unquote
 
-from app import config, http_client
-from app import despesas
+import httpx
+from celery.exceptions import SoftTimeLimitExceeded
+
+from app import coletores_comum as comum
+from app import config, despesas, http_client
+from app.erros import RespostaInvalida
 from app.folha import _cached
+from app.storage import nome_arquivo_seguro
 
 log = logging.getLogger(__name__)
 
 PAGE_SIZE = 1000
 
 
-def _get_json(url, params=None):
+def _get_json(url, params=None, tentativas: int = 3):
+    """GET de JSON com novas tentativas (5xx/429/rede). HTTP 204 = sem
+    conteudo -> []. Corpo vazio/nao-JSON com 200 -> RespostaInvalida."""
     with http_client.new_client() as c:
-        resp = c.get(url, params={k: v for k, v in (params or {}).items() if v is not None})
-        resp.raise_for_status()
-        return resp.json()
+        resp = comum.requisicao(
+            c, "GET", url, params={k: v for k, v in (params or {}).items() if v is not None},
+            tentativas=tentativas, contexto=url,
+        )
+        if resp.status_code == 204:
+            return []
+        return comum.json_de(resp, url)
 
 
-def _data(body) -> list:
-    """Normaliza {'data': [...]} e lista plana."""
-    if isinstance(body, list):
-        return body
-    return body.get("data") or []
+def _data(body, contexto: str = "") -> list:
+    """Normaliza {'data': [...]} e lista plana. Envelope sem a lista 'data'
+    (ex.: erro com HTTP 200) -> RespostaInvalida; antes virava [] e o periodo
+    ficava 'sem dados'. Todos os endpoints usados aqui respondem lista plana ou
+    {'data': [...]} (conferido nas APIs)."""
+    return comum.lista_json(body, "data", contexto)
+
+
+def _lista(url, params=None) -> list:
+    return _data(_get_json(url, params), url)
 
 
 def _paged(url, params=None, size: int = PAGE_SIZE,
            delay: Optional[float] = None,
-           size_key: str = "quantidade") -> Iterator[dict]:
-    """Pagina com pagina+size_key. Para em: pagina vazia/curta, total
-    'qtd_registros' atingido, ou pagina repetida (API que ignora pagina
-    e devolve sempre tudo — ex.: transferencia-recursos, suprimento)."""
-    page = 1
-    got = 0
-    total = None
-    primeira = None
+           size_key: str = "quantidade",
+           exige_linhas: bool = False) -> Iterator[dict]:
+    """Pagina com pagina+size_key ate o fim (ver comum.paginar_json): segue o
+    total 'qtd_registros' quando a API informa; sem ele, pagina curta nao
+    encerra (pede a seguinte e para na vazia); pagina repetida = API que
+    ignora 'pagina' e devolve tudo (ex.: transferencia-recursos, suprimento)."""
     with http_client.new_client() as c:
-        while True:
-            p = {"pagina": page, size_key: size, **(params or {})}
-            resp = c.get(url, params=p)
-            resp.raise_for_status()
-            body = resp.json()
-            rows = _data(body)
-            if total is None and isinstance(body, dict):
-                total = body.get("qtd_registros")
-            if not rows:
-                return
-            if page == 1:
-                primeira = rows[0]
-            elif rows[0] == primeira:
-                return
-            yield from rows
-            got += len(rows)
-            if len(rows) < size or (total is not None and got >= int(total)):
-                return
-            page += 1
-            if delay:
-                time.sleep(delay)
+        yield from comum.paginar_json(
+            c, url, params, tamanho=size, chave_tamanho=size_key,
+            pausa_paginas=delay or 0, exige_linhas=exige_linhas,
+        )
 
 
 def _month_key(row, *fields):
-    """'dd/mm/aaaa' -> (ano, mes). Retorna None se nao parsear."""
+    """Data do row ('dd/mm/aaaa' ou ISO 'aaaa-mm-dd[T...]') -> (ano, mes).
+    None se a linha nao traz a data (campo nulo/vazio). Formato desconhecido,
+    ou o campo ausente da linha (API mudou o nome) -> RespostaInvalida: antes
+    a linha sumia em silencio (datas ISO eram descartadas)."""
+    presente = False
     for f in fields:
-        v = row.get(f)
-        if isinstance(v, str) and "/" in v:
-            try:
-                d, m, a = v.split("/")
-                return int(a), int(m)
-            except ValueError:
-                continue
+        if f in row:
+            presente = True
+            ym = comum.ano_mes(row.get(f), f"campo {f}")
+            if ym is not None:
+                return ym
+    if not presente:
+        raise RespostaInvalida(f"linha sem o campo de data {'/'.join(fields)} (o formato da API mudou?)")
     return None
+
+
+def _confere_datas(rotulo: str, lidas: int, sem_data: int, campo: str) -> None:
+    """Linhas com data nula nao entram em mes nenhum: avisa; se TODAS vierem
+    sem data, e mudanca de formato (nao 'sem dados')."""
+    if lidas and sem_data == lidas:
+        raise RespostaInvalida(f"{rotulo}: nenhuma das {lidas} linhas traz '{campo}'")
+    if sem_data:
+        log.warning("%s: %d de %d linhas sem '%s' (fora de qualquer periodo)", rotulo, sem_data, lidas, campo)
 
 
 def _sel(row, field, siglas) -> bool:
@@ -105,6 +120,16 @@ def _periodos_mes(lista):
 
 def _periodos_ano(lista):
     return [{"ano": int(a)} for a in sorted(lista)]
+
+
+def _limite(rows: list, limite: int, rotulo: str) -> list:
+    """Resposta de GET unico com 'qtdRegistros=N': vir com N linhas (ou mais)
+    indica corte no limite — a API nao pagina, entao e erro, nao 'tudo'."""
+    if len(rows) >= limite:
+        raise RespostaInvalida(
+            f"{rotulo}: a API devolveu {len(rows)} linhas, o limite pedido ({limite}); "
+            "pode haver mais registros e ela nao pagina")
+    return rows
 
 
 _SIGLA_KEYS = ("sigla", "sigla_orgao", "siglaOrgao")
@@ -134,29 +159,32 @@ def _orgaos_padrao(lista, sigla_key=None, nome_key=None, pref_nome=False):
 
 
 # ============ EMPENHOS (api-notas-empenho) ============
-# GET /notas-empenho?ano&mes devolve o MES INTEIRO num so JSON (~28k linhas).
+# GET /notas-empenho?ano&mes devolve o MES INTEIRO num so JSON (conferido:
+# 12.689 linhas em jan/2025, sem limite redondo). Nao paginar: 'pagina' +
+# 'qtdRegistros' devolvem paginas que se sobrepoem (ordem instavel).
 EMP_BASE = config.EMPENHOS_API_BASE
+LIMITE_EMP_UG = 100000
 
 
 def empenhos_periods():
     def _get():
-        return _periodos_mes(_data(_get_json(f"{EMP_BASE}/notas-empenho/ano-mes")))
+        return _periodos_mes(_lista(f"{EMP_BASE}/notas-empenho/ano-mes"))
     return _cached("emp:periods", _get)
 
 
 def empenhos_orgaos(ano, mes):
     def _get():
-        return _orgaos_padrao(_data(_get_json(f"{EMP_BASE}/filtros/orgaos-empenho", {"ano": ano})))
+        return _orgaos_padrao(_lista(f"{EMP_BASE}/filtros/orgaos-empenho", {"ano": ano}))
     return _cached(f"emp:orgaos:{ano}", _get)
 
 
 def empenhos_iter(recorte, siglas):
     # 'pagina' e obrigatorio na spec; 'mes' nao consta mas filtra de fato
-    body = _get_json(
+    rows = _lista(
         f"{EMP_BASE}/notas-empenho",
         {"ano": recorte["ano"], "mes": recorte["mes"], "pagina": 1},
     )
-    for row in _data(body):
+    for row in rows:
         if _sel(row, "orgao", siglas):
             yield row
 
@@ -168,23 +196,30 @@ TR_BASE = config.TRANSF_REC_API_BASE
 
 def transf_rec_periods():
     def _get():
-        return _periodos_mes(_data(_get_json(f"{TR_BASE}/transferencia-recursos/ano-mes")))
+        return _periodos_mes(_lista(f"{TR_BASE}/transferencia-recursos/ano-mes"))
     return _cached("tr:periods", _get)
 
 
 def transf_rec_orgaos(ano, mes):
     def _get():
-        return _orgaos_padrao(_data(_get_json(f"{TR_BASE}/filtros/orgaos-empenho", {"ano": ano})))
+        return _orgaos_padrao(_lista(f"{TR_BASE}/filtros/orgaos-empenho", {"ano": ano}))
     return _cached(f"tr:orgaos:{ano}", _get)
 
 
 def transf_rec_iter(recorte, siglas):
     alvo = (recorte["ano"], recorte["mes"])
+    lidas = sem_data = 0
     for row in _paged(f"{TR_BASE}/transferencia-recursos",
                       params={"ano": recorte["ano"]},
                       delay=config.FOLHA_PAGE_DELAY_SECONDS):
-        if _month_key(row, "dt_despesa") == alvo and _sel(row, "orgao", siglas):
+        lidas += 1
+        ym = _month_key(row, "dt_despesa")
+        if ym is None:
+            sem_data += 1
+            continue
+        if ym == alvo and _sel(row, "orgao", siglas):
             yield row
+    _confere_datas(f"Transf. recursos {recorte['ano']}", lidas, sem_data, "dt_despesa")
 
 
 # ============ RECEITAS (api-receitas-publicas) ============
@@ -198,7 +233,7 @@ def receitas_periods():
     def _get():
         anos = sorted(
             int(a["ano"] if isinstance(a, dict) else a)
-            for a in _data(_get_json(f"{REC_BASE}/combos/anos"))
+            for a in _lista(f"{REC_BASE}/combos/anos")
         )
         hoje = datetime.now()
         out = []
@@ -212,7 +247,7 @@ def receitas_periods():
 
 def receitas_orgaos(ano, mes):
     def _get():
-        raw = _data(_get_json(f"{REC_BASE}/combos/orgaos", {"ano": ano}))
+        raw = _lista(f"{REC_BASE}/combos/orgaos", {"ano": ano})
         out = []
         for g in raw:
             label = g.get("siglaOrgao") or g.get("sigla") or g.get("nomeOrgao") or g.get("nome")
@@ -223,12 +258,12 @@ def receitas_orgaos(ano, mes):
 
 
 def receitas_iter(recorte, siglas):
-    body = _get_json(f"{REC_BASE}/receitas-publicas", {
+    rows = _lista(f"{REC_BASE}/receitas-publicas", {
         "ano": recorte["ano"],
         "mesInicial": recorte["mes"],
         "mesFinal": recorte["mes"],
     })
-    for row in _data(body):
+    for row in rows:
         # a lista de orgaos do combo vem com NOME; o row tem sigla+nome
         if _sel(row, "siglaOrgao", siglas) or _sel(row, "nomeOrgao", siglas):
             yield row
@@ -242,7 +277,7 @@ BM_BASE = config.BENS_MOVEIS_API_BASE
 
 def bens_moveis_periods():
     def _get():
-        return _periodos_mes(_data(_get_json(f"{BM_BASE}/bens-moveis/ano-mes")))
+        return _periodos_mes(_lista(f"{BM_BASE}/bens-moveis/ano-mes"))
     return _cached("bm:periods", _get)
 
 
@@ -250,7 +285,7 @@ def bens_moveis_orgaos(ano, mes):
     def _get():
         # os rows de filtro trazem o NOME do orgao, nao a sigla
         return _orgaos_padrao(
-            _data(_get_json(f"{BM_BASE}/bens-moveis/orgaos", {"ano": ano, "mes": mes})),
+            _lista(f"{BM_BASE}/bens-moveis/orgaos", {"ano": ano, "mes": mes}),
             nome_key="nome_orgao", pref_nome=True,
         )
     return _cached(f"bm:orgaos:{ano}:{mes}", _get)
@@ -273,47 +308,46 @@ def bens_moveis_iter(recorte, siglas):
 # dt_diaria no cliente. Dataset de recorte unico (granularity='range'):
 # um documento por job cobrindo todo o intervalo.
 DIA_BASE = config.DIARIAS_API_BASE
+_DIARIAS_PAGINAS_ANTIGAS = 3  # paginas seguidas so com datas anteriores ao recorte
 
 
 def diarias_periods():
     def _get():
-        return _periodos_mes(_data(_get_json(f"{DIA_BASE}/dados-diarios/ano-mes")))
+        return _periodos_mes(_lista(f"{DIA_BASE}/dados-diarios/ano-mes"))
     return _cached("dia:periods", _get)
 
 
 def diarias_orgaos(ano, mes):
     def _get():
-        return _orgaos_padrao(_data(_get_json(f"{DIA_BASE}/dados-diarios/orgao/atualizado", {"ano": ano})))
+        return _orgaos_padrao(_lista(f"{DIA_BASE}/dados-diarios/orgao/atualizado", {"ano": ano}))
     return _cached(f"dia:orgaos:{ano}", _get)
 
 
 def diarias_iter(recorte, siglas):
+    """A API devolve as diarias mais recentes primeiro. A varredura para cedo
+    (depois de 3 paginas seguidas so com datas anteriores ao recorte) SO
+    enquanto essa ordem decrescente se confirma linha a linha; ao primeiro
+    sinal de outra ordem, varre ate a ultima pagina — o resultado nao depende
+    da ordem, so o tempo."""
     ini = (recorte["ano_ini"], recorte["mes_ini"])
     fim = (recorte["ano_fim"], recorte["mes_fim"])
-    page, old_pages = 1, 0
-    with http_client.new_client() as c:
-        while old_pages < 3:  # para cedo se a pagina inteira for mais antiga que o recorte
-            resp = c.get(
-                f"{DIA_BASE}/dados-diarios/filtro",
-                params={"pagina": page, "quantidade": PAGE_SIZE},
-            )
-            resp.raise_for_status()
-            rows = _data(resp.json())
-            if not rows:
-                return
-            datas = [_month_key(r, "dt_diaria") for r in rows]
-            for row, ym in zip(rows, datas):
-                if ym is not None and ini <= ym <= fim and _sel(row, "orgao", siglas):
-                    yield row
-            validos = [d for d in datas if d is not None]
-            if validos and max(validos) < ini:
-                old_pages += 1
-            else:
-                old_pages = 0
-            if len(rows) < PAGE_SIZE:
-                return
-            page += 1
-            time.sleep(config.FOLHA_PAGE_DELAY_SECONDS)
+    decrescente, anterior, antigas, lidas, sem_data = True, None, 0, 0, 0
+    for row in _paged(f"{DIA_BASE}/dados-diarios/filtro", delay=config.FOLHA_PAGE_DELAY_SECONDS):
+        lidas += 1
+        ym = _month_key(row, "dt_diaria")
+        if ym is None:
+            sem_data += 1
+            continue
+        if anterior is not None and ym > anterior and decrescente:
+            decrescente = False
+            log.info("Diarias: a API nao respondeu em ordem decrescente de data — varrendo todas as paginas")
+        anterior = ym
+        if ini <= ym <= fim and _sel(row, "orgao", siglas):
+            yield row
+        antigas = antigas + 1 if ym < ini else 0
+        if decrescente and antigas >= _DIARIAS_PAGINAS_ANTIGAS * PAGE_SIZE:
+            break
+    _confere_datas("Diarias", lidas, sem_data, "dt_diaria")
 
 
 # ============ SUPRIMENTO DE FUNDOS (api-suprimento-fundos) ============
@@ -323,7 +357,7 @@ SUP_BASE = config.SUPRIMENTO_API_BASE
 
 def suprimento_periods():
     def _get():
-        return _periodos_ano(_data(_get_json(f"{SUP_BASE}/suprimento-fundos/anos")))
+        return _periodos_ano(_lista(f"{SUP_BASE}/suprimento-fundos/anos"))
     return _cached("sup:periods", _get)
 
 
@@ -331,7 +365,7 @@ def suprimento_orgaos(ano, mes):
     def _get():
         # sem sigla na API — o row traz o nome completo do orgao
         return _orgaos_padrao(
-            _data(_get_json(f"{SUP_BASE}/suprimento-fundos/orgaos", {"ano": ano})),
+            _lista(f"{SUP_BASE}/suprimento-fundos/orgaos", {"ano": ano}),
             nome_key="nome", pref_nome=True,
         )
     return _cached(f"sup:orgaos:{ano}", _get)
@@ -352,13 +386,13 @@ OBR_BASE = config.OBRAS_API_BASE
 
 def obras_periods():
     def _get():
-        return _periodos_ano(_data(_get_json(f"{OBR_BASE}/obras-publicas/anos")))
+        return _periodos_ano(_lista(f"{OBR_BASE}/obras-publicas/anos"))
     return _cached("obr:periods", _get)
 
 
 def obras_orgaos(ano, mes):
     def _get():
-        return _orgaos_padrao(_data(_get_json(f"{OBR_BASE}/obras-publicas/orgaos", {"ano": ano})))
+        return _orgaos_padrao(_lista(f"{OBR_BASE}/obras-publicas/orgaos", {"ano": ano}))
     return _cached(f"obr:orgaos:{ano}", _get)
 
 
@@ -378,13 +412,13 @@ ARE_BASE = config.AREAS_API_BASE
 
 def areas_periods():
     def _get():
-        return _periodos_ano(_data(_get_json(f"{ARE_BASE}/areas-tematicas/anos")))
+        return _periodos_ano(_lista(f"{ARE_BASE}/areas-tematicas/anos"))
     return _cached("are:periods", _get)
 
 
 def _areas_tipos():
     def _get():
-        return [t["descricao"] for t in _data(_get_json(f"{ARE_BASE}/areas-tematicas/tipos"))]
+        return [t["descricao"] for t in _lista(f"{ARE_BASE}/areas-tematicas/tipos")]
     return _cached("are:tipos", _get)
 
 
@@ -392,7 +426,7 @@ def areas_orgaos(ano, mes):
     def _get():
         # por-orgaos devolve o nome do orgao no campo 'orgao'
         return _orgaos_padrao(
-            _data(_get_json(f"{ARE_BASE}/areas-tematicas/orgaos", {"ano": ano})),
+            _lista(f"{ARE_BASE}/areas-tematicas/orgaos", {"ano": ano}),
             pref_nome=True,
         )
     return _cached(f"are:orgaos:{ano}", _get)
@@ -400,11 +434,10 @@ def areas_orgaos(ano, mes):
 
 def areas_iter(recorte, siglas):
     for tipo in _areas_tipos():
-        body = _get_json(
+        rows = _lista(
             f"{ARE_BASE}/areas-tematicas/por-orgaos",
             {"tipoAreaTematica": tipo, "ano": recorte["ano"]},
         )
-        rows = _data(body)
         if rows and isinstance(rows[0], list):
             rows = rows[0]  # alguns endpoints aninham: {"data": [[...]]}
         for row in rows:
@@ -414,29 +447,42 @@ def areas_iter(recorte, siglas):
 
 # ============ BENS IMOVEIS (api-bens-imoveis) ============
 # Inventario patrimonial — snapshot sem periodo (granularity='snapshot');
-# /filtros?situacao=A|I&qtdRegistros=N devolve ate N num so GET.
+# /filtros?situacao=A|I&qtdRegistros=N devolve ate N num so GET (a API
+# respeita o qtdRegistros: chegar ao limite = resposta cortada).
 BIM_BASE = config.BENS_IMOVEIS_API_BASE
+LIMITE_BIM = 200000
 
 
 def bens_imoveis_orgaos(ano, mes):
     def _get():
-        return _orgaos_padrao(_data(_get_json(f"{BIM_BASE}/filtros/orgaos")))
+        return _orgaos_padrao(_lista(f"{BIM_BASE}/filtros/orgaos"))
     return _cached("bim:orgaos", _get)
 
 
 def bens_imoveis_iter(recorte, siglas):
     for situacao in ("A", "I"):
-        body = _get_json(
-            f"{BIM_BASE}/bens-imoveis/filtros", {"situacao": situacao, "qtdRegistros": 200000}
+        rows = _limite(
+            _lista(f"{BIM_BASE}/bens-imoveis/filtros", {"situacao": situacao, "qtdRegistros": LIMITE_BIM}),
+            LIMITE_BIM, f"Bens imoveis (situacao {situacao})",
         )
-        for row in _data(body):
+        for row in rows:
             if _sel(row, "orgao", siglas):
                 yield {**row, "situacao": "Ativo" if situacao == "A" else "Inativo"}
 
 
 # ============ TRANSF. VOLUNTARIAS (api-transferencias-voluntarias) ============
 # Instrumentos/convenios — snapshot paginado (granularity='snapshot').
+# A API responde {"data": []} quando o tamanho de pagina passa do limite dela
+# (~500): lista de instrumentos vazia nunca e "sem dados" (exige_linhas).
 TV_BASE = config.TRANSF_VOL_API_BASE
+
+
+def _tv_instrumentos(delay=None) -> Iterator[dict]:
+    return _paged(
+        f"{TV_BASE}/transferencias-voluntarias/instrumentos",
+        size=500,  # a API responde vazio acima de ~500
+        delay=delay, exige_linhas=True,
+    )
 
 
 def transf_vol_orgaos(ano, mes):
@@ -446,10 +492,7 @@ def transf_vol_orgaos(ano, mes):
 
     def _get():
         out = {}
-        for row in _paged(
-            f"{TV_BASE}/transferencias-voluntarias/instrumentos",
-            size=500,
-        ):
+        for row in _tv_instrumentos():
             nome = row.get("nomeConcedente")
             if nome:
                 out[transparencia.orgao_slug(nome)] = nome
@@ -470,11 +513,7 @@ def transf_vol_iter(recorte, siglas):
     alvo = _tv_match(siglas)
     from app import transparencia
 
-    for row in _paged(
-        f"{TV_BASE}/transferencias-voluntarias/instrumentos",
-        size=500,  # a API responde vazio acima de ~500
-        delay=config.FOLHA_PAGE_DELAY_SECONDS,
-    ):
+    for row in _tv_instrumentos(config.FOLHA_PAGE_DELAY_SECONDS):
         if alvo is None or transparencia.orgao_slug(row.get("nomeConcedente") or "") in alvo:
             yield row
 
@@ -485,9 +524,7 @@ def _tv_instrumento_sigla():
 
     def _get():
         out = {}
-        for row in _paged(
-            f"{TV_BASE}/transferencias-voluntarias/instrumentos", size=500
-        ):
+        for row in _tv_instrumentos():
             nome = row.get("nomeConcedente")
             if row.get("idinstrumento") and nome:
                 out[row["idinstrumento"]] = transparencia.orgao_slug(nome)
@@ -515,23 +552,23 @@ def transf_vol_licitacoes(recorte, siglas):
 def transf_vol_docs(recorte, siglas):
     """Documentos dos instrumentos (termo + plano de trabalho) — PDFs por
     ORGAO CONCEDENTE: cada convenio vai pra pasta da sigla do concedente
-    (ex.: SEINFRA/transf_voluntarias/documentos/010-2017/termo.pdf)."""
+    (ex.: SEINFRA/transf_voluntarias/documentos/010_2017/termo.pdf).
+    Item: {'url','orgao','sub','nome','nome_antigo'} (contrato de iter_docs)."""
     from app import transparencia
 
     del recorte
     alvo = _tv_match(siglas)
-    for row in _paged(
-        f"{TV_BASE}/transferencias-voluntarias/instrumentos",
-        size=500,
-        delay=config.FOLHA_PAGE_DELAY_SECONDS,
-    ):
+    for row in _tv_instrumentos(config.FOLHA_PAGE_DELAY_SECONDS):
         concedente = row.get("nomeConcedente")
         if not concedente:
             continue
         slug = transparencia.orgao_slug(concedente)
         if alvo and slug not in alvo:
             continue
-        numero = transparencia.orgao_slug(str(row.get("numeroAno") or row.get("idinstrumento")))
+        # mesmo nome de pasta de antes (orgao_slug de um numero = _nome_seguro),
+        # sem consultar a API de orgaos para cada convenio
+        numero = transparencia._nome_seguro(str(row.get("numeroAno") or row.get("idinstrumento")))
+        sub = nome_arquivo_seguro(numero, padrao="SEM_NUMERO")
         for tipo, campo in (
             ("termo", "documentoTermoInstrumentoS3ID"),
             ("plano_trabalho", "documentoPlanoTrabalhoS3ID"),
@@ -539,15 +576,19 @@ def transf_vol_docs(recorte, siglas):
             s3id = row.get(campo)
             if not s3id:
                 continue
-            yield {
+            item = {
                 "url": (
                     f"{TV_BASE}/transferencias-voluntarias/instrumentos/"
                     f"documentos/{s3id}/pdf"
                 ),
                 "orgao": slug,
-                "sub": numero,
-                "nome": f"{tipo}.pdf",
+                "sub": sub,
+                "nome": f"{tipo}.pdf",  # o endpoint e /pdf: extensao certa
+                "nome_antigo": f"{tipo}.pdf",
             }
+            if sub != numero:
+                item["sub_antigo"] = numero
+            yield item
 
 
 # ---------- PNCP — Portal Nacional de Contratacoes Publicas (Lei 14.133/21) ----------
@@ -556,7 +597,8 @@ def transf_vol_docs(recorte, siglas):
 # indexa por CNPJ do orgao (nao por sigla) — o mapa abaixo cobre o executivo
 # estadual do PA; pra incluir outro orgao, basta descobrir o CNPJ e adicionar.
 # Documentos (edital/ata/contrato PDF) ficam na pncp-api, servico separado que
-# oscila — iter_docs e best-effort e nao derruba a unidade do CSV.
+# oscila — iter_docs e best-effort e nao derruba a unidade do CSV: a falha ao
+# listar os anexos de uma compra vira um item {'falha': ...} que a tarefa conta.
 
 PNCP_CNPJS = {
     "DETRAN": "04822060000140",
@@ -570,6 +612,14 @@ PNCP_CNPJS = {
     "SEOP": "03137985000190",
     "SESPA": "05054929000117",
 }
+PNCP_TAM_PAGINA = 200  # a consulta recusa (HTTP 400) tamanhos grandes (1000)
+# pncp-api fora do ar: depois de tantas falhas seguidas, as compras restantes
+# viram falha sem novo pedido (antes eram horas esperando timeout)
+PNCP_MAX_FALHAS_SEGUIDAS = 5
+# extensoes de documento mantidas no nome do anexo; outra "extensao" ('Ata 01.2025')
+# e parte do titulo e o arquivo fica sem extensao (a tarefa poe a certa pelo conteudo)
+EXT_DOCUMENTO = {"pdf", "zip", "rar", "7z", "doc", "docx", "xls", "xlsx", "odt", "ods",
+                 "csv", "txt", "rtf", "jpg", "jpeg", "png"}
 
 
 def pncp_orgaos(ano: int, mes: int):
@@ -582,31 +632,49 @@ def pncp_periods():
     return [{"ano": a, "mes": None} for a in range(2023, datetime.now().year + 1)]
 
 
+def _pncp_siglas(siglas):
+    """Siglas pedidas; None = todos os orgaos mapeados (antes: nenhum)."""
+    return list(siglas) if siglas else list(PNCP_CNPJS)
+
+
 def _pncp_contratos_list(ano: int, cnpj: str) -> list[dict]:
     """Contratos do orgao no ano — cacheado p/ iter_docs+iter_rows usarem 1 fetch.
-    PNCP responde 204 (corpo vazio) quando o orgao nao tem contrato no
-    periodo — trata como lista vazia em vez de deixar o json() quebrar."""
+    Ordem dos testes: nao-2xx -> erro (5xx/429 com novas tentativas); 204 ->
+    nada no periodo (so antes da 1a pagina com dados ou depois da ultima);
+    200 com corpo vazio ou sem 'data'/'totalPaginas' -> RespostaInvalida.
+    Antes um 429/503 de corpo vazio encerrava a paginacao e a lista PARCIAL
+    ficava no cache."""
 
     def _fetch():
-        rows, pagina = [], 1
+        rows, pagina, total_pag, total_reg = [], 1, None, None
+        ctx = f"PNCP contratos {cnpj} {ano}"
         with http_client.new_client() as c:
             while True:
-                resp = c.get(
-                    f"{config.PNCP_API_BASE}/contratos",
+                resp = comum.requisicao(
+                    c, "GET", f"{config.PNCP_API_BASE}/contratos",
                     params={
                         "dataInicial": f"{ano}0101",
                         "dataFinal": f"{ano}1231",
                         "cnpjOrgao": cnpj,
                         "pagina": pagina,
-                        "tamanhoPagina": 200,
+                        "tamanhoPagina": PNCP_TAM_PAGINA,
                     },
+                    contexto=f"{ctx} (pagina {pagina})",
                 )
-                if resp.status_code == 204 or not resp.content:
+                if resp.status_code == 204:
+                    if total_pag is not None and pagina <= total_pag:
+                        raise RespostaInvalida(f"{ctx}: pagina {pagina} de {total_pag} veio vazia (HTTP 204)")
                     return rows
-                resp.raise_for_status()
-                d = resp.json()
-                rows += _data(d)
-                if pagina >= d.get("totalPaginas", 1):
+                d = comum.json_de(resp, f"{ctx} (pagina {pagina})")
+                rows += _data(d, f"{ctx} (pagina {pagina})")
+                tp = d.get("totalPaginas") if isinstance(d, dict) else None
+                if isinstance(tp, bool) or not isinstance(tp, int):
+                    raise RespostaInvalida(f"{ctx}: resposta sem 'totalPaginas' (pagina {pagina})")
+                if total_pag is None:
+                    total_pag, total_reg = tp, d.get("totalRegistros")
+                if pagina >= tp:
+                    if isinstance(total_reg, int) and len(rows) < total_reg:
+                        raise RespostaInvalida(f"{ctx}: {len(rows)} de {total_reg} contratos (resposta truncada)")
                     return rows
                 pagina += 1
                 time.sleep(config.FOLHA_PAGE_DELAY_SECONDS)
@@ -642,7 +710,7 @@ def _flat_contrato(row: dict, sigla: str) -> dict:
 
 def pncp_contratos_iter(recorte: dict, siglas: list | None):
     ano = recorte["ano"]
-    for sigla in siglas or []:
+    for sigla in _pncp_siglas(siglas):
         cnpj = PNCP_CNPJS.get(str(sigla).upper())
         if not cnpj:
             continue
@@ -661,13 +729,33 @@ def _compra_ref(contrato: dict):
         return None
 
 
+def nome_anexo(sequencial, titulo) -> str:
+    """Nome do anexo na pasta do processo: '<sequencialDocumento>-<titulo seguro>'
+    (unico na pasta: dois 'Edital.pdf' da mesma compra nao se sobrescrevem mais).
+    Titulo com '/' ou '../' nao cria pasta. Extensao so se for de documento
+    conhecido; sem ela, fica sem extensao (a tarefa poe a certa pelo conteudo —
+    o PNCP tambem serve ZIP/DOCX/XLSX)."""
+    seguro = nome_arquivo_seguro(re.sub(r"[\\/]+", "_", str(titulo or "")), padrao="arquivo")
+    stem, ext = os.path.splitext(seguro)
+    if ext and ext[1:].lower() not in EXT_DOCUMENTO:
+        stem, ext = seguro.replace(".", "_"), ""
+    return f"{sequencial}-{stem}{ext.lower()}"
+
+
 def pncp_contratos_docs(recorte: dict, siglas: list | None):
     """Arquivos da contratacao vinculada a cada contrato (edital, ata,
     contrato). Uma compra pode gerar varios contratos — dedup por ref.
-    Falha na pncp-api de uma compra = warn + segue (best-effort)."""
+
+    Item: {'url','orgao','sub','nome','nome_antigo'[,'sub_antigo']} — 'nome' e
+    'sub' seguros (ver nome_anexo); 'nome_antigo'/'sub_antigo' = os valores
+    EXATOS da versao anterior (para a tarefa migrar o que ja foi baixado).
+    Falha ao listar os anexos de uma compra -> {'falha': motivo} (a tarefa conta;
+    antes era so um aviso no log)."""
     ano = recorte["ano"]
     vistos = set()
-    for sigla in siglas or []:
+    dono_da_pasta: dict[str, tuple] = {}  # sub -> compra: 2 compras com o mesmo processo nao dividem pasta
+    falhas_seguidas = 0
+    for sigla in _pncp_siglas(siglas):
         cnpj = PNCP_CNPJS.get(str(sigla).upper())
         if not cnpj:
             continue
@@ -677,27 +765,53 @@ def pncp_contratos_docs(recorte: dict, siglas: list | None):
                 continue
             vistos.add(ref)
             ccnpj, cano, cseq = ref
+            rotulo = f"{ccnpj}-{cano}-{cseq} (processo {ctr.get('processo') or '-'})"
+            if falhas_seguidas >= PNCP_MAX_FALHAS_SEGUIDAS:
+                yield {"falha": f"PNCP compra {rotulo}: anexos nao consultados "
+                                f"(pncp-api falhou {falhas_seguidas} vezes seguidas)"}
+                continue
             base = f"{config.PNCP_FILES_BASE}/orgaos/{ccnpj}/compras/{cano}/{cseq}"
             try:
-                body = _get_json(f"{base}/arquivos")
-                arquivos = _data(body)
+                arquivos = _data(_get_json(f"{base}/arquivos", tentativas=2), f"{base}/arquivos")
+            except SoftTimeLimitExceeded:
+                raise  # limite de tempo da tarefa: nao vira "falha de um processo"
             except Exception as e:
+                if isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (404, 410):
+                    # resposta definitiva da fonte ("Compra nao encontrada"): nao ha
+                    # anexo publicado — como o anexo retirado (404), nao e falha;
+                    # senao a unidade ficaria FAILED em toda execucao, sem saida
+                    falhas_seguidas = 0
+                    log.info("pncp-api sem a compra %s (HTTP %d): sem anexos", ref, e.response.status_code)
+                    continue
+                falhas_seguidas += 1
                 log.warning("pncp-api arquivos falhou p/ %s: %s", ref, e)
+                yield {"falha": f"PNCP compra {rotulo}: lista de anexos indisponivel ({comum._descricao(e)})"[:300]}
                 continue
-            proc = re.sub(
+            falhas_seguidas = 0
+            sub_antigo = re.sub(
                 r"[^\w.-]+", "_",
                 str(ctr.get("processo") or f"{cano}-{cseq}"),
             ).strip("_")
+            sub = nome_arquivo_seguro(sub_antigo, padrao=f"{cano}-{cseq}")
+            if dono_da_pasta.setdefault(sub, ref) != ref:
+                sub = nome_arquivo_seguro(f"{sub}_{cano}-{cseq}")
+                dono_da_pasta.setdefault(sub, ref)
             for a in arquivos:
-                titulo = a.get("titulo") or f"arquivo_{a.get('sequencialDocumento')}"
-                if "." not in titulo:
-                    titulo += ".pdf"
-                yield {
-                    "url": f"{base}/arquivos/{a['sequencialDocumento']}",
+                seq = a.get("sequencialDocumento") if isinstance(a, dict) else None
+                if seq in (None, ""):
+                    yield {"falha": f"PNCP compra {rotulo}: anexo sem sequencialDocumento na lista"}
+                    continue
+                titulo = a.get("titulo") or f"arquivo_{seq}"
+                item = {
+                    "url": f"{base}/arquivos/{seq}",
                     "orgao": sigla,
-                    "sub": proc,
-                    "nome": titulo,
+                    "sub": sub,
+                    "nome": nome_anexo(seq, titulo),
+                    "nome_antigo": titulo if "." in titulo else titulo + ".pdf",
                 }
+                if sub != sub_antigo:
+                    item["sub_antigo"] = sub_antigo
+                yield item
             time.sleep(config.FOLHA_PAGE_DELAY_SECONDS)
 
 
@@ -723,15 +837,28 @@ def diario_orgaos(ano, mes):
 
 
 def _diario_edicoes(ano: int) -> list[dict]:
-    """Edicoes do ano lidas da listagem de diretorio da IOEPA (cacheado)."""
+    """Edicoes do ano lidas da listagem de diretorio da IOEPA (cacheado).
+    Pagina que nao e a listagem de /pages/<ano>/ (erro com HTTP 200) ou com
+    link de PDF que a leitura nao reconhece -> RespostaInvalida; listagem
+    certa sem PDF nenhum = ano sem edicoes (zero linhas)."""
 
     def _get():
+        url = f"{config.IOEPA_BASE}/pages/{ano}/"
         with http_client.new_client(timeout=config.HTTP_TIMEOUT_SECONDS * 2) as c:
-            resp = c.get(f"{config.IOEPA_BASE}/pages/{ano}/")
-            resp.raise_for_status()
+            resp = comum.requisicao(c, "GET", url, contexto=f"IOEPA {ano}")
             html = resp.content.decode("latin-1")
+        listagem = (re.search(rf"<title>[^<]*/pages/{ano}/?\s*</title>", html, re.IGNORECASE)
+                    or "to parent directory" in html.lower())
+        if not listagem:
+            raise RespostaInvalida(f"IOEPA {ano}: {url} nao devolveu a listagem de diretorio esperada")
+        linhas = _DOE_LINHA.findall(html)
+        links = re.findall(rf'HREF="/pages/{ano}/[^"]+\.pdf"', html, re.IGNORECASE)
+        if len(linhas) < len(links):
+            raise RespostaInvalida(
+                f"IOEPA {ano}: {len(links)} PDFs na listagem, mas so {len(linhas)} linhas reconhecidas "
+                "(o formato da listagem mudou?)")
         out = []
-        for data, hora, tam, path in _DOE_LINHA.findall(html):
+        for data, hora, tam, path in linhas:
             arquivo = unquote(path.rsplit("/", 1)[-1])
             m = re.match(r"(\d{4})\.(\d{2})\.(\d{2})(.*)\.pdf$", arquivo, re.IGNORECASE)
             out.append({
@@ -759,6 +886,8 @@ def diario_iter(recorte, siglas):
 
 
 def diario_docs(recorte, siglas):
+    """Item: {'url','orgao','sub','nome','nome_antigo'} — 'nome' seguro (o
+    nome do arquivo vem da listagem, decodificado de %XX)."""
     if not _diario_alvo(siglas):
         return
     for ed in _diario_edicoes(recorte["ano"]):
@@ -766,7 +895,8 @@ def diario_docs(recorte, siglas):
             "url": ed["url"],
             "orgao": DOE_SIGLA,
             "sub": str(ed["ano"]),
-            "nome": ed["arquivo"],
+            "nome": nome_arquivo_seguro(ed["arquivo"], padrao=f"edicao_{ed['data_edicao'] or 'sem_data'}.pdf"),
+            "nome_antigo": ed["arquivo"],
         }
 
 
@@ -777,6 +907,7 @@ def diario_docs(recorte, siglas):
 # orgao-pai e sem o campo da UG. Estes datasets quebram por UG: um arquivo por UG.
 # Ids de orgao/UG MUDAM por ano — sempre resolvidos pelo ano do recorte.
 DSP_ROOT = config.DESPESAS_API_BASE.removesuffix("/despesas")
+LIMITE_DSP_UG = 1000  # detalhamento/ug ignora qtdRegistros (conferido): limite so de seguranca
 
 
 def _rotulos_unicos(itens):
@@ -796,13 +927,13 @@ def _ugs_empenhos(ano):
 
     def _get():
         itens = []
-        for o in _data(_get_json(f"{EMP_BASE}/filtros/orgaos-empenho", {"ano": ano})):
+        for o in _lista(f"{EMP_BASE}/filtros/orgaos-empenho", {"ano": ano}):
             if not o.get("id_orgao"):
                 continue
-            ugs = _data(_get_json(
+            ugs = _lista(
                 f"{EMP_BASE}/filtros/unidades-gestoras-empenho",
                 {"orgao": o["id_orgao"], "ano": ano},
-            ))
+            )
             for u in ugs:
                 itens.append({
                     "sigla_api": str(u.get("sigla") or u["unidade_gestora"]).strip(),
@@ -826,10 +957,10 @@ def _ugs_despesas(ano):
             nome = str(o.get("orgao") or "").strip()
             suf = f"-{o['sigla']}"
             pai_nome = nome[: -len(suf)] if nome.endswith(suf) else nome
-            ugs = _data(_get_json(
+            ugs = _lista(
                 f"{DSP_ROOT}/filtros/unidades-gestoras-despesa",
                 {"orgao": o["id_orgao"], "ano": ano},
-            ))
+            )
             for u in ugs:
                 itens.append({
                     "sigla_api": str(u.get("sigla") or u["unidade_gestora"]).strip(),
@@ -865,12 +996,15 @@ def empenhos_ug_iter(recorte, siglas):
     for ug in _ugs_empenhos(ano):
         if alvo is not None and transparencia.orgao_slug(ug["label"]) not in alvo:
             continue
-        body = _get_json(
-            f"{EMP_BASE}/notas-empenho",
-            {"ano": ano, "mes": mes, "orgao": ug["id_orgao"], "unidade": ug["id_ug"],
-             "pagina": 1, "qtdRegistros": 100000},
+        rows = _limite(
+            _lista(
+                f"{EMP_BASE}/notas-empenho",
+                {"ano": ano, "mes": mes, "orgao": ug["id_orgao"], "unidade": ug["id_ug"],
+                 "pagina": 1, "qtdRegistros": LIMITE_EMP_UG},
+            ),
+            LIMITE_EMP_UG, f"Empenhos da UG {ug['label']} {ano}/{mes:02d}",
         )
-        for row in _data(body):
+        for row in rows:
             yield {**row, "unidade_gestora": ug["nome"], "sigla_ug": ug["sigla_api"]}
 
 
@@ -891,11 +1025,15 @@ def despesas_ug_iter(recorte, siglas):
         por_pai.setdefault(ug["id_orgao"], (ug["pai_nome"], []))[1].append(ug)
     for pai_nome, ugs in por_pai.values():
         por_nome = {transparencia._chave(u["nome"]): u for u in ugs}
-        body = _get_json(
-            f"{DSP_ROOT}/despesas/detalhamento/ug",
-            {"ano": ano, "mesInicio": mes, "mesFim": mes, "qtdRegistros": 1000, "orgao": pai_nome},
+        rows = _limite(
+            _lista(
+                f"{DSP_ROOT}/despesas/detalhamento/ug",
+                {"ano": ano, "mesInicio": mes, "mesFim": mes, "qtdRegistros": LIMITE_DSP_UG,
+                 "orgao": pai_nome},
+            ),
+            LIMITE_DSP_UG, f"Despesas por UG de {pai_nome} {ano}/{mes:02d}",
         )
-        for row in _data(body):
+        for row in rows:
             ug = por_nome.get(transparencia._chave(row.get("unidade_gestora")))
             if ug is not None:
                 yield {**row, "sigla_ug": ug["sigla_api"]}

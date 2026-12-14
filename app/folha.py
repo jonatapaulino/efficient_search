@@ -10,6 +10,7 @@ import threading
 import time
 from typing import Iterator, Optional
 
+from app import coletores_comum as comum
 from app import config, http_client
 
 log = logging.getLogger(__name__)
@@ -40,26 +41,25 @@ def _descarta(key: str) -> None:
         _cache.pop(key, None)
 
 
+def _lista(url: str, params: Optional[dict] = None) -> list:
+    """GET de uma lista {'data': [...]}: 5xx/429/rede com novas tentativas;
+    envelope sem 'data' (erro com HTTP 200) -> RespostaInvalida."""
+    with http_client.new_client() as c:
+        resp = comum.requisicao(c, "GET", url, params=params, contexto=url)
+        return comum.lista_json(comum.json_de(resp, url), "data", url)
+
+
 def list_periods() -> list[dict]:
     """Periodos publicados: [{'ano': 2025, 'mes': 1, 'mes_extenso': 'JANEIRO'}]."""
     def _get():
-        with http_client.new_client() as c:
-            resp = c.get(f"{config.FOLHA_API_BASE}/ano-mes")
-            resp.raise_for_status()
-            return resp.json()["data"]
+        return _lista(f"{config.FOLHA_API_BASE}/ano-mes")
     return _cached("periods", _get)
 
 
 def list_orgaos(ano: int, mes: int) -> list[dict]:
     """Orgaos com folha publicada no periodo: [{'id_orgao', 'sigla', 'orgao'}]."""
     def _get():
-        with http_client.new_client() as c:
-            resp = c.get(
-                f"{config.FOLHA_API_BASE}/orgaos/atualizado",
-                params={"ano": ano, "mes": mes},
-            )
-            resp.raise_for_status()
-            return resp.json()["data"]
+        return _lista(f"{config.FOLHA_API_BASE}/orgaos/atualizado", {"ano": ano, "mes": mes})
     return _cached(f"orgaos:{ano}:{mes}", _get)
 
 
@@ -68,28 +68,20 @@ def iter_funcionarios(
 ) -> Iterator[dict]:
     """Itera os registros da folha do periodo (paginas de `page_size`).
 
-    `orgao` = id_orgao; None = todos. Para quando uma pagina vem vazia.
-    Lanca httpx.HTTPError/HTTPStatusError em falhas — retriavel pela task."""
+    `orgao` = id_orgao; None = todos. A API nao informa total: pagina CURTA
+    nao encerra (o servidor pode limitar o tamanho abaixo do pedido) — so a
+    pagina vazia encerra (ver comum.paginar_json). Falhas sobem como
+    ErroTransitorio/RespostaInvalida/httpx — retriaveis pela task."""
     size = page_size or config.FOLHA_PAGE_SIZE
-    params = {"ano": ano, "mes": mes, "quantidade": size}
+    params = {"ano": ano, "mes": mes}
     if orgao is not None:
         params["orgao"] = orgao
     with http_client.new_client(timeout=config.HTTP_TIMEOUT_SECONDS * 2) as c:
-        pagina = 1
-        while True:
-            resp = c.get(
-                f"{config.FOLHA_API_BASE}/funcionarios/filtro",
-                params={**params, "pagina": pagina},
-            )
-            resp.raise_for_status()
-            rows = resp.json().get("data") or []
-            if not rows:
-                return
-            yield from rows
-            pagina += 1
-            if len(rows) < size:
-                return
-            time.sleep(config.FOLHA_PAGE_DELAY_SECONDS)
+        yield from comum.paginar_json(
+            c, f"{config.FOLHA_API_BASE}/funcionarios/filtro", params, tamanho=size,
+            pausa_paginas=config.FOLHA_PAGE_DELAY_SECONDS,
+            contexto=f"Folha {ano}/{mes:02d}" + (f" orgao {orgao}" if orgao is not None else ""),
+        )
 
 
 def iter_rows(ano: int, mes: int, siglas: Optional[list[str]] = None) -> Iterator[dict]:

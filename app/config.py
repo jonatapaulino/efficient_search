@@ -179,7 +179,8 @@ BENS_IMOVEIS_API_BASE = os.getenv("BENS_IMOVEIS_API_BASE", "https://api-bens-imo
 TRANSF_VOL_API_BASE = os.getenv("TRANSF_VOL_API_BASE", "https://api-transferencias-voluntarias.sistemas.pa.gov.br")
 # PNCP — Portal Nacional de Contratacoes Publicas (Lei 14.133/21)
 # consulta = dados; pncp-api = arquivos de documento (edital/ata/contrato)
-IOEPA_BASE = os.getenv("IOEPA_BASE", "http://www.ioepa.com.br")
+# https: mesma listagem do http (conferido), sem o PDF trafegar em claro
+IOEPA_BASE = os.getenv("IOEPA_BASE", "https://www.ioepa.com.br")
 PNCP_API_BASE = os.getenv("PNCP_API_BASE", "https://pncp.gov.br/api/consulta/v1")
 PNCP_FILES_BASE = os.getenv("PNCP_FILES_BASE", "https://pncp.gov.br/pncp-api/v1")
 

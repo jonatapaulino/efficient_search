@@ -4,12 +4,15 @@ Alguns portais (ex.: caapp.com.br) nao trazem os links dos documentos no HTML:
 a lista fica dentro dos arquivos .js e so aparece depois do clique. Aqui lemos
 esses .js e devolvemos o link de download direto de cada arquivo do Drive,
 com o nome do documento na query (vira o nome do arquivo guardado)."""
+import functools
 import logging
 import re
-from functools import lru_cache
+import threading
+import time
 from urllib.parse import quote, urljoin, urlparse
 
 from bs4 import BeautifulSoup
+from celery.exceptions import SoftTimeLimitExceeded
 
 from app import http_client
 
@@ -17,6 +20,43 @@ log = logging.getLogger(__name__)
 
 MAX_SCRIPTS = 60
 MAX_BYTES_JS = 3_000_000
+
+# Pastas do Drive e .js ficam em cache so por CACHE_TTL s: com lru_cache um
+# worker de vida longa nunca via um arquivo novo na pasta (nem um .js novo do
+# site) ate reiniciar. Falha nao entra no cache.
+CACHE_TTL = 600
+_agora = time.monotonic  # os testes trocam o relogio
+
+
+def _cache_ttl(maxsize: int):
+    def deco(fn):
+        dados: dict = {}
+        trava = threading.Lock()
+
+        @functools.wraps(fn)
+        def f(chave):
+            with trava:
+                item = dados.get(chave)
+                if item is not None and _agora() - item[0] < CACHE_TTL:
+                    return item[1]
+            valor = fn(chave)
+            with trava:
+                agora = _agora()
+                if chave not in dados and len(dados) >= maxsize:
+                    for k in [k for k, (t, _) in dados.items() if agora - t >= CACHE_TTL]:
+                        del dados[k]
+                    while len(dados) >= maxsize:  # ainda cheio: sai o mais antigo
+                        del dados[min(dados, key=lambda k: dados[k][0])]
+                dados[chave] = (agora, valor)
+            return valor
+
+        def cache_clear():
+            with trava:
+                dados.clear()
+
+        f.cache_clear = cache_clear
+        return f
+    return deco
 
 _DRIVE_ID = r"drive\.google\.com/(?:file/d/|open\?id=)([A-Za-z0-9_-]{20,})"
 # {label:`Edital 01`,href:`https://drive.google.com/file/d/ID/view`}
@@ -31,12 +71,23 @@ MAX_NIVEL_PASTA = 3
 _CHUNK = re.compile(r"\./([A-Za-z0-9_.-]+\.js)")
 
 
+# extensoes que o nome guardado ja pode trazer (as mesmas que
+# tasks._filename_from_url reconhece; com outra, o nome viraria um hash)
+_EXT_CONHECIDAS = (".pdf", ".zip", ".xlsx", ".docx", ".rar")
+
+
 def url_download(file_id: str, nome: str = "") -> str:
+    """Link de download direto; `nome` (rotulo do documento) vai na query e
+    vira o nome do arquivo guardado. '.pdf' so e acrescentado quando o nome nao
+    termina numa extensao conhecida (antes 'planilha.xlsx' virava
+    'planilha.xlsx.pdf')."""
     url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
     if nome:
         nome = re.sub(r"\s+", "_", nome.strip())
         nome = re.sub(r"[^\w.\-]+", "_", nome, flags=re.UNICODE).strip("_")[:120]
-        url += f"&nome={quote(nome)}.pdf"
+        if not nome.lower().endswith(_EXT_CONHECIDAS):
+            nome += ".pdf"
+        url += f"&nome={quote(nome)}"
     return url
 
 
@@ -50,7 +101,7 @@ def link_google(href: str, texto: str = "") -> str | None:
     return url_planilha(m.group(1)) if m else None
 
 
-@lru_cache(maxsize=256)
+@_cache_ttl(maxsize=256)
 def _html_pasta(pasta_id: str) -> str:
     with http_client.new_client(timeout=30) as c:
         r = c.get(f"https://drive.google.com/embeddedfolderview?id={pasta_id}")
@@ -67,6 +118,8 @@ def arquivos_da_pasta(pasta_id: str, nivel: int = 0, vistos: set | None = None) 
     vistos.add(pasta_id)
     try:
         html = _html_pasta(pasta_id)
+    except SoftTimeLimitExceeded:
+        raise
     except Exception as exc:
         log.warning("Pasta do Drive %s indisponivel: %s", pasta_id, exc)
         return []
@@ -117,12 +170,21 @@ def _scripts_da_pagina(page_url: str, html: str) -> list[str]:
     return urls
 
 
-@lru_cache(maxsize=64)
+@_cache_ttl(maxsize=64)
 def _baixa_js(url: str) -> str:
+    """Texto do .js, lido em streaming ate MAX_BYTES_JS bytes (antes o arquivo
+    inteiro ia para a memoria e so depois era cortado)."""
     with http_client.new_client(timeout=40) as c:
-        r = c.get(url)
-        r.raise_for_status()
-        return r.text[:MAX_BYTES_JS]
+        with c.stream("GET", url) as r:
+            r.raise_for_status()
+            partes, lidos = [], 0
+            for bloco in r.iter_bytes():
+                partes.append(bloco)
+                lidos += len(bloco)
+                if lidos >= MAX_BYTES_JS:
+                    break
+            corpo = b"".join(partes)[:MAX_BYTES_JS]
+            return corpo.decode(r.charset_encoding or "utf-8", errors="replace")
 
 
 def documentos_do_drive(page_url: str, html: str) -> list[str]:
@@ -144,6 +206,8 @@ def documentos_do_drive(page_url: str, html: str) -> list[str]:
         vistos.add(u)
         try:
             js = _baixa_js(u)
+        except SoftTimeLimitExceeded:
+            raise
         except Exception as exc:  # um chunk fora do ar nao derruba a pagina
             log.warning("JS %s indisponivel: %s", u, exc)
             continue
