@@ -44,7 +44,7 @@ check(coleta.ColetaConfig(url="https://x.pa.gov.br/a", modo="arquivos").modo == 
 init_db()
 enfileirados = []
 tasks.download_document.apply_async = lambda args, **kw: enfileirados.append(args[0]["url"])
-coleta.buscar_linhas = lambda cfg, pausa=0: iter(LISTA)
+coleta.buscar_linhas = lambda cfg, pausa=0, avisos=None: iter(LISTA)
 
 with SessionLocal() as s:
     sec = Secretaria(sigla="LISTA_T", url_base="https://api.exemplo.pa.gov.br", tipo="coleta",

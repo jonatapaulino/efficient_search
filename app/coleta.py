@@ -16,6 +16,7 @@ a coleta anda pagina a pagina ate vir vazia/repetida ou chegar em ``max_paginas`
 """
 import hashlib
 import json
+import logging
 import re
 import time
 from typing import Iterator, Literal
@@ -26,6 +27,8 @@ from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field, field_validator
 
 from app import http_client, rede
+
+log = logging.getLogger(__name__)
 
 
 class ColetaConfig(BaseModel):
@@ -252,7 +255,11 @@ def _pagina(cfg: ColetaConfig, url: str) -> list[dict]:
         return linhas_tabela(http_client.texto(resp, corpo), cfg.caminho, str(resp.url))
 
 
-def buscar_linhas(cfg: ColetaConfig, max_paginas: int | None = None, pausa: float = 0) -> Iterator[dict]:
+def buscar_linhas(cfg: ColetaConfig, max_paginas: int | None = None, pausa: float = 0,
+                  avisos: list[str] | None = None) -> Iterator[dict]:
+    """avisos: recebe o aviso de que a coleta parou no limite de paginas com a
+    ultima pagina cheia (o site pode ter mais) — antes parava calada; com o
+    padrao de 1 pagina, uma fonte paginada trazia so a 1a."""
     paginado = "{page}" in cfg.url
     n = min(cfg.max_paginas, max_paginas or cfg.max_paginas) if paginado else 1
     anterior = None
@@ -269,6 +276,12 @@ def buscar_linhas(cfg: ColetaConfig, max_paginas: int | None = None, pausa: floa
         yield from linhas
         if paginado and i < n - 1 and pausa:
             time.sleep(pausa)
+    else:
+        if paginado and avisos is not None:
+            aviso = (f"parou no limite de {n} página(s) com a última cheia — o site pode ter mais; "
+                     "aumente \"páginas\" na fonte")
+            log.warning("Coleta %s: %s", cfg.url, aviso)
+            avisos.append(aviso)
 
 
 def testar(cfg: ColetaConfig, amostra: int = 15) -> dict:

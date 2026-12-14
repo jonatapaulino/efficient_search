@@ -20,7 +20,7 @@ from bs4 import BeautifulSoup
 from celery import Task
 from celery.exceptions import SoftTimeLimitExceeded
 from celery.signals import worker_ready
-from sqlalchemy import and_, delete, func, or_, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, OperationalError as SAOperationalError
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
@@ -1818,6 +1818,9 @@ def _reenvia_dead_letters_locais(limite: int = 200) -> int:
     return n
 
 
+_ERRO_PARADO = json.dumps({"erro": "parou sem terminar (nenhuma atividade por muitas horas)"}, ensure_ascii=False)
+
+
 @celery.task
 def reconcile_stalled():
     """Fecha as janelas de trabalho orfao que o contador de pending nao cobre:
@@ -1903,10 +1906,12 @@ def reconcile_stalled():
                 ~contador_recente,
             )
             .values(status=JobStatus.FAILED, completed_at=now,
-                    progresso_json=func.coalesce(
-                        ScrapingJob.progresso_json,
-                        json.dumps({"erro": "parou sem terminar (nenhuma atividade por muitas horas)"},
-                                   ensure_ascii=False)))
+                    # o progresso do Drive fica; o da coleta (so o aviso de limite de
+                    # paginas) da lugar ao motivo da falha
+                    progresso_json=case(
+                        (ScrapingJob.tipo == "coleta", _ERRO_PARADO),
+                        else_=func.coalesce(ScrapingJob.progresso_json, _ERRO_PARADO),
+                    ))
             .execution_options(synchronize_session=False)
         ).rowcount
         s.commit()
@@ -2333,9 +2338,10 @@ def _coleta_de_arquivos(job_id: uuid.UUID, secretaria_id: uuid.UUID, sigla: str,
     download, como se um robo de PDFs o tivesse achado. Nao gera CSV."""
     if _ja_feita(job_id, unidade):
         return  # reentrega: a lista ja foi lida e gravada
+    avisos: list[str] = []
     try:
         urls = coleta.urls_de_arquivos(
-            coleta.buscar_linhas(cfg, pausa=config.DISCOVERY_DELAY_SECONDS), cfg.url
+            coleta.buscar_linhas(cfg, pausa=config.DISCOVERY_DELAY_SECONDS, avisos=avisos), cfg.url
         )
     except httpx.HTTPStatusError as exc:
         code = exc.response.status_code
@@ -2375,9 +2381,10 @@ def _coleta_de_arquivos(job_id: uuid.UUID, secretaria_id: uuid.UUID, sigla: str,
             _inc_pending(s, job_id)
             filhos.append(_filho("download_document", _id_tarefa(job_id, "doc", doc_id),
                                  _payload_download(u, job_id, secretaria_id, doc_id), doc_id))
+        extra = {"progresso_json": json.dumps({"aviso": avisos[0]}, ensure_ascii=False)} if avisos else {}
         s.execute(
             update(ScrapingJob).where(ScrapingJob.id == job_id)
-            .values(total_pdfs_encontrados=len(filhos), ja_existiam=ja)
+            .values(total_pdfs_encontrados=len(filhos), ja_existiam=ja, **extra)
         )
         finish_task_unit(s, job_id, unidade, filhos)  # a propria leitura da lista terminou
     _publica_filhos(job_id, unidade, filhos)
@@ -2449,10 +2456,19 @@ def coletar_fonte(self, payload: dict):
             _registra(s, status_download=DownloadStatus.FAILED, erro=motivo[:500])
         _falha_da_raiz(job_id, motivo[:500])  # o job aparece como falha, com o motivo
 
+    avisos: list[str] = []
+
+    def _guarda_aviso(s):
+        """Aviso de que a coleta parou no limite de paginas (o site pode ter
+        mais): fica no job para o painel mostrar junto do resultado."""
+        if avisos:
+            s.execute(update(ScrapingJob).where(ScrapingJob.id == job_id)
+                      .values(progresso_json=json.dumps({"aviso": avisos[0]}, ensure_ascii=False)))
+
     with tempfile.SpooledTemporaryFile(max_size=SPOOL_MAX_BYTES) as tmp:
         try:
             total, n_colunas = _linhas_para_csv(
-                coleta.buscar_linhas(cfg, pausa=config.DISCOVERY_DELAY_SECONDS), tmp, job_id
+                coleta.buscar_linhas(cfg, pausa=config.DISCOVERY_DELAY_SECONDS, avisos=avisos), tmp, job_id
             )
         except _Cancelado:
             log.info("Job %s cancelado durante a coleta", job_id)
@@ -2482,6 +2498,7 @@ def coletar_fonte(self, payload: dict):
                 select(Documento).where(Documento.hash_sha256 == digest)
             ).scalar_one_or_none()
             if dupe and dupe.secretaria_id == secretaria_id:
+                _guarda_aviso(s)
                 _registra(
                     s, minio_path=dupe.minio_path, tamanho_bytes=size,
                     status_download=DownloadStatus.SUCCESS, downloaded_at=agora,
@@ -2500,9 +2517,11 @@ def coletar_fonte(self, payload: dict):
         with SessionLocal() as s:
             try:
                 # dupe de OUTRA fonte: copia propria nesta pasta, sem o hash (UNIQUE)
+                _guarda_aviso(s)
                 _registra(s, hash_sha256=None if dupe else digest, **fechar)
             except IntegrityError:
                 s.rollback()
+                _guarda_aviso(s)
                 _registra(s, hash_sha256=None, **fechar)
         log.info("Coleta %s ok: %d registros, %d colunas -> %s", sigla, total, n_colunas, path)
 
