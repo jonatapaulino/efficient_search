@@ -64,7 +64,7 @@ async def lifespan(_app: FastAPI):
         conn = broker._connect()
         broker.declare_topology(conn.channel())
         conn.close()
-    except pika.exceptions.AMQPError:
+    except (pika.exceptions.AMQPError, OSError):  # OSError: nome do rabbitmq nao resolve
         log.warning("RabbitMQ indisponivel no startup — DLX sera declarada sob demanda")
     yield
 
