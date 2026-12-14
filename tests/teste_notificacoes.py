@@ -2,7 +2,7 @@
 import os
 import stat
 
-from app import notificacoes, tasks
+from app import notificacoes, segredos, tasks
 from app.database import SessionLocal, init_db
 from app.models import Documento, DownloadStatus, JobStatus, ScrapingJob, Secretaria
 
@@ -34,6 +34,11 @@ check(raiz not in cam.parents, f"config do e-mail (com a senha) fica fora da pas
 antigo = Path(notificacoes.CAMINHO_ANTIGO)
 antigo.parent.mkdir(parents=True, exist_ok=True)
 antigo.write_text('{"smtp_host": "smtp.velho.com", "smtp_senha": "s1"}', encoding="utf-8")
+segredos._persistente = lambda caminho: False  # sem o volume segredos-data: o original fica
+c0 = notificacoes.carregar()
+check(c0["smtp_host"] == "smtp.velho.com" and antigo.exists() and cam.exists(),
+      "segredos sem volume: config copiada e o original mantido")
+segredos._persistente = lambda caminho: True
 c0 = notificacoes.carregar()
 check(c0["smtp_host"] == "smtp.velho.com" and not antigo.exists() and cam.exists(),
       "config antiga migrada para a pasta de segredos (e apagada da pasta de arquivos)")

@@ -4,13 +4,15 @@ Ficam numa pasta PROPRIA (config.SEGREDOS_DIR), fora da pasta de arquivos. Tudo
 o que lista, compacta, envia ao Drive ou mostra os arquivos baixados trabalha
 naquela pasta, e um segredo guardado dentro dela podia sair junto. As versoes
 anteriores gravavam em <arquivos>/.drive e <arquivos>/.notificacoes: migra()
-traz o arquivo para ca na primeira leitura e apaga o antigo.
+traz o arquivo para ca na primeira leitura e apaga o antigo — so se a pasta
+nova for um volume (ver _persistente).
 """
 import logging
 import os
 import tempfile
 
 log = logging.getLogger(__name__)
+_avisou_sem_volume = False
 
 
 def _apaga(caminho: str) -> None:
@@ -61,10 +63,30 @@ def _cria_se_nao_existe(caminho: str, conteudo: str) -> None:
         _apaga(tmp)
 
 
+def _persistente(caminho: str) -> bool:
+    """A pasta do segredo esta num volume (montagem propria, a pasta ou uma
+    acima dela, fora a raiz)? Sem volume — imagem nova com um docker-compose.yml
+    antigo — cada conteiner teria a sua copia na camada efemera: apagar o
+    original perderia o segredo na recriacao, e os outros conteineres (api,
+    workers) nao o achariam mais."""
+    p = os.path.dirname(os.path.abspath(caminho))
+    while os.path.dirname(p) != p:  # a raiz do sistema e sempre montagem: nao conta
+        try:
+            if os.path.ismount(p):
+                return True
+        except OSError:
+            return False
+        p = os.path.dirname(p)
+    return False
+
+
 def migra(antigo: str, novo: str) -> None:
-    """Move o segredo do local antigo para o novo. Se os dois existem, vale o
-    novo e o antigo e apagado. Falhas so vao para o log: o pior caso e o
-    painel pedir para conectar a conta (ou digitar a senha) de novo."""
+    """Copia o segredo do local antigo para o novo (se o novo nao existe; senao
+    vale o novo) e apaga o antigo se o novo estiver num volume. Sem volume o
+    antigo fica (escondido, fora do que e listado/compactado/enviado). Falhas so
+    vao para o log: o pior caso e o painel pedir para conectar a conta (ou
+    digitar a senha) de novo."""
+    global _avisou_sem_volume
     if not antigo or os.path.abspath(antigo) == os.path.abspath(novo):
         return
     try:
@@ -74,6 +96,13 @@ def migra(antigo: str, novo: str) -> None:
             with open(antigo, encoding="utf-8", newline="") as f:
                 conteudo = f.read()
             _cria_se_nao_existe(novo, conteudo)
+        if not _persistente(novo):
+            if not _avisou_sem_volume:
+                _avisou_sem_volume = True
+                log.warning("A pasta de segredos (%s) nao e um volume: o segredo foi copiado, mas o original "
+                            "em %s fica (use o docker-compose.yml desta versao, volume segredos-data)",
+                            os.path.dirname(os.path.abspath(novo)), antigo)
+            return
         _apaga(antigo)
         try:
             os.rmdir(os.path.dirname(antigo))  # a pasta oculta antiga, se ficou vazia
