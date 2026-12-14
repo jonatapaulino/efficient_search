@@ -99,11 +99,17 @@ Por padrão o crawl só baixa PDFs com cara de material financeiro (`CRAWL_PDF_A
 
 Para sites que não são só lista de PDFs — painel, seção **⚙ Fonte de dados**:
 
-- **API / JSON**: a URL devolve JSON; a lista de registros é achada sozinha (ou informe o caminho, ex.: `dados.itens`). Objetos aninhados viram colunas (`a.b`).
+- **Base pronta**: a lista no topo do formulário traz bases públicas já conferidas (Comex Stat, SIOPS, SIOPE, IBAMA, INCRA, SICAR, LDI, IPS, IFDM, Atlas da Violência…). Escolher uma preenche o formulário; as que não têm via automática (login, CAPTCHA, painel sem exportação) aparecem com o motivo e o jeito de obter. A lista fica em `app/catalogo_bases.py`.
+- **API / JSON**: a URL devolve JSON; a lista de registros é achada sozinha (ou informe o caminho, ex.: `dados.itens`). Objetos aninhados viram colunas (`a.b`). `features.*.properties` pega o campo `properties` de cada item de `features` (serviços de mapas: fica sem a geometria).
 - **Página com tabela (HTML)**: vira linhas/colunas (a maior tabela da página, ou o seletor CSS informado). Links dentro das células ganham uma coluna extra `<coluna> (link)`. Marque *página com JavaScript* se a tabela só aparece com JS (usa o Chrome headless).
-- **Paginação**: ponha `{page}` na URL (`https://x/api?pagina={page}`); anda até vir vazia/repetida ou até *páginas* (padrão **1**). Se parar no limite com a última página cheia, a tarefa avisa no painel ("parou no limite de N página(s)") — aumente *páginas*.
+- **Arquivo de dados**: a URL devolve um CSV ou uma planilha `.xlsx`, solto ou dentro de `.zip`/`.gz` — as linhas do arquivo viram as linhas da coleta. Separador (`;` `,` tab `|`) e codificação (UTF-8, Latin-1) são reconhecidos sozinhos. *Linha do cabeçalho*: onde estão os nomes das colunas, quando há título antes. *Onde estão os dados*: a aba da planilha (`IFDM*` = todas que começam assim, com a coluna `aba`) ou o arquivo dentro do `.zip` (vazio = a primeira aba / o maior arquivo). `.xls` antigo e `.ods` não são lidos — use *guardar o arquivo*.
+- **Guardar o arquivo como está**: baixa o que a URL devolve (PDF, `.zip`, `.xls`, mapa…) sem ler por dentro, com a extensão certa. Na coleta seguinte, só baixa de novo se o arquivo mudou no site.
+- **Paginação**: ponha `{page}` na URL (`https://x/api?pagina={page}`); anda até vir vazia/repetida ou até *páginas* (padrão **1**). Para sites que paginam por deslocamento, use `{offset}` e informe o *tamanho da página* (`…&startIndex={offset}&count=5000` → 0, 5000, 10000…). Se parar no limite com a última página cheia, a tarefa avisa no painel ("parou no limite de N página(s)") — aumente *páginas*.
+- **Variáveis** (avançado): `nome = valores`, uma por linha, e `{nome}` no endereço — a coleta faz um pedido por valor (por combinação, se houver mais de uma) e o valor vira coluna. Valores: `a, b, c` · `2018..2025` · `municipios-pa` (os 144 códigos do IBGE, 7 dígitos; `municipios-pa-6` para 6 dígitos — a coluna `<nome>_nome` traz o nome do município). Combinação que o site não tem (HTTP 404) fica de fora, com aviso. `{todos-municipios-pa}` / `{todos-municipios-pa-6}` no endereço = todos os códigos num pedido só. Limite: `COLETA_MAX_COMBINACOES` (2000).
+- **Filtro** (avançado): `coluna = valor`, uma condição por linha — só as linhas que passam em todas são guardadas (`SG_UF = PA` num arquivo do país inteiro). Também `!=`, `~` (contém), `!~`, `^=` (começa com) e `a|b`; sem diferença de maiúscula/acento. Coluna que não existe é erro, não "nenhuma linha".
+- **Pedido por POST** (avançado): preencha o *corpo do pedido* (JSON ou formulário; aceita os mesmos marcadores do endereço).
 - **Cabeçalhos** (avançado): `Authorization: Bearer …` etc. — vão só para o site da fonte (não seguem um redirecionamento para outro site).
-- Use **🔍 Testar** antes de salvar: mostra colunas e amostra sem gravar nada.
+- Use **🔍 Testar** antes de salvar: mostra colunas e amostra sem gravar nada (com variáveis, só o primeiro pedido; de arquivo grande, só o começo).
 - Saída: um CSV por coleta em `downloads/<sigla>/<ano>/<sigla>-<data_hora>.csv`. Conteúdo idêntico ao da coleta anterior não gera arquivo novo. Célula que começa com `=`, `+`, `-`, `@` (fórmula no Excel) ganha um `'` na frente; números negativos ficam como estão.
 - Para rodar todo dia sozinha, use a **⏰ Agenda diária** da fonte (ver abaixo).
 
@@ -171,6 +177,9 @@ docker compose up -d --scale worker-discovery=4 --scale worker-download=8
 | `PROXY_POOL` | — | Proxies separados por `;` ou `,` p/ discovery |
 | `DESTINOS_PERMITIDOS` | — | Destinos internos que a coleta PODE acessar (nomes, IPs ou CIDR separados por vírgula) — ver *Segurança* |
 | `ARQUIVO_MAX_BYTES` / `RESPOSTA_MAX_BYTES` | 1 GiB / 100 MB | Maior arquivo baixado / maior página ou resposta lida para a memória (acima: falha com o motivo). `ANEXO_MAX_BYTES` virou `ARQUIVO_MAX_BYTES` |
+| `DESCOMPACTADO_MAX_BYTES` | 16 GiB | Coleta de arquivo de dados: maior CSV/planilha aceito dentro de um `.zip` (é lido em fluxo, sem ir para o disco) |
+| `COLETA_MAX_COMBINACOES` | `2000` | Coleta genérica com variáveis: máximo de pedidos (combinações) numa fonte |
+| `TLS_CIFRAS_ANTIGAS` / `TLS_COMPLETA_CADEIA` | `true` / `true` | Ajustes do TLS da coleta, sempre com o certificado conferido — ver *Segurança*. `false` volta ao comportamento antigo |
 | `ZIP_SIMULTANEOS` | `2` | Downloads `.zip` de tarefas ao mesmo tempo |
 | `PAINEL_BIND` | `127.0.0.1` | Endereço do painel; `0.0.0.0` abre para a rede local |
 | `PAINEL_HOSTS` | — | Nomes extras pelos quais o painel é aberto (túnel/proxy) |
@@ -256,6 +265,7 @@ Indisponíveis (sem API alcançável — endpoints não respondem): `compras`, `
 - **Reconciliador**: task periódica do Beat marca documentos `PENDING` órfãos e jobs `RUNNING` zumbis (sem nenhuma atividade há `JOB_STALL_HOURS`) como `FAILED` — coletas longas que seguem trabalhando não são interrompidas
 - **Tarefas longas**: limite de tempo abaixo do `consumer_timeout` do RabbitMQ; anexos que não couberem continuam numa tarefa nova (os já baixados são pulados)
 - **Tetos**: arquivo maior que `ARQUIVO_MAX_BYTES` ou página maior que `RESPOSTA_MAX_BYTES` vira falha com o motivo, em vez de encher o disco/a memória
+- **TLS**: o certificado do site é sempre conferido. Dois ajustes, os mesmos dos navegadores, fazem funcionar sites oficiais que antes falhavam: cifras RSA+AES-GCM como último recurso (servidores antigos, ex.: SICAR) e, quando o site não manda o certificado intermediário (ex.: INEP), a busca dele no endereço que o próprio certificado indica — só é aceito se fecha a cadeia até uma raiz em que o sistema já confia. Certificado vencido, autoassinado ou de outro site continua recusado
 - **Re-download**: arquivo que mudou no site e cujo arquivo antigo é usado por outro documento (cópia idêntica) ganha um caminho próprio (`…__v<hash>.pdf`) — o do outro não é sobrescrito
 - **JS**: páginas sem links no HTML bruto são rerenderizadas via Browserless
 
