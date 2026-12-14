@@ -39,7 +39,7 @@ from app.schemas import (
     SecretariaUpdate,
 )
 from app.tasks import (
-    ERROS_PERMANENTES, avancar_fila, descartar_falhas, descartar_paginas_fila_erros,
+    ERROS_PERMANENTES, avancar_fila, celula_segura, descartar_falhas, descartar_paginas_fila_erros,
     desconectar_drive, drive_conectado, pasta_drive_do_link, salvar_conexao_drive, start_envio_drive,
     fonte_do_documento, marcar_como_avisados, refazer_falhas,
     requeue_dead_letters, start_coleta_job, start_dataset_job, start_job_for_secretaria,
@@ -1897,10 +1897,11 @@ def relatorio_cobertura(
         w.writerow(["dado", "orgao", "unidades", "com_dados", "sem_dados_na_fonte", "falharam", "pendentes",
                     "de", "ate", "periodos_com_falha", "periodos_faltando", "bytes", "atualizado"])
         for r in saida:
-            w.writerow([r["nome"], r["orgao"], r["total"], r["com_dados"], r["sem_dados"], r["falharam"],
-                        r["pendentes"], r["de"], r["ate"], " ".join(r["periodos_com_falha"]),
-                        " ".join(r["lacunas"]) + (" ..." if r["lacunas_n"] > len(r["lacunas"]) else ""),
-                        r["bytes"], r["atualizado"] or ""])
+            w.writerow([celula_segura(v) for v in (
+                r["nome"], r["orgao"], r["total"], r["com_dados"], r["sem_dados"], r["falharam"],
+                r["pendentes"], r["de"], r["ate"], " ".join(r["periodos_com_falha"]),
+                " ".join(r["lacunas"]) + (" ..." if r["lacunas_n"] > len(r["lacunas"]) else ""),
+                r["bytes"], r["atualizado"] or "")])
         return Response(
             content=("\ufeff" + buf.getvalue()).encode("utf-8"), media_type="text/csv; charset=utf-8",
             headers={"Content-Disposition": 'attachment; filename="relatorio-coletas.csv"'},

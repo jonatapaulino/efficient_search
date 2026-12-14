@@ -70,6 +70,11 @@ BROWSERLESS_TOKEN = os.getenv("BROWSERLESS_TOKEN", "scraper")
 PROXY_POOL = [
     p.strip() for p in os.getenv("PROXY_POOL", "").replace(";", ",").split(",") if p.strip()
 ]
+# A coleta nunca acessa os servicos internos (rabbitmq, postgres, a rede do
+# Docker, localhost, metadados da nuvem) — ver app/rede.py. Destinos internos
+# que DEVEM ser acessados (ex.: portal na mesma maquina): nomes, IPs ou redes
+# CIDR separados por virgula, ex.: 127.0.0.1,10.20.0.0/16,portal.intranet
+DESTINOS_PERMITIDOS = os.getenv("DESTINOS_PERMITIDOS", "")
 
 MAX_RETRIES = _int("MAX_RETRIES", 5)
 RETRY_BASE_SECONDS = _int("RETRY_BASE_SECONDS", 120)
@@ -115,9 +120,13 @@ MAX_CONTINUACOES = _int("MAX_CONTINUACOES", 20)
 # Mensagem que derruba o worker (falta de memoria...) volta a fila; depois de
 # tantas voltas vai para a fila de erros em vez de travar o worker para sempre
 MAX_REENTREGAS = _int("MAX_REENTREGAS", 5)
-# Maior anexo aceito (documentos das contratacoes/convenios): acima disso o
-# anexo conta como falha com o motivo, em vez de encher a memoria/disco
-ANEXO_MAX_BYTES = _int("ANEXO_MAX_BYTES", 1024 * 1024 * 1024)
+# Maior arquivo baixado (documentos dos portais e anexos das contratacoes):
+# acima disso o download para e conta como falha com o motivo, em vez de
+# encher o disco
+ARQUIVO_MAX_BYTES = _int("ARQUIVO_MAX_BYTES", 1024 * 1024 * 1024)
+# Maior pagina/resposta lida para a memoria (HTML do crawl, API ou tabela da
+# coleta, pagina renderizada)
+RESPOSTA_MAX_BYTES = _int("RESPOSTA_MAX_BYTES", 100 * 1024 * 1024)
 
 # Crawl diario das secretarias cadastradas (Beat). Desligue para rodar so as
 # coletas automaticas de dados abertos abaixo.

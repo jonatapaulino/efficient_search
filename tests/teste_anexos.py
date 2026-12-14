@@ -108,15 +108,15 @@ try:
 except httpx.HTTPStatusError:
     ok = True
 check(ok, "HTTP 500 sobe como erro passageiro (tenta de novo)")
-limite, config.ANEXO_MAX_BYTES = config.ANEXO_MAX_BYTES, 1000
+limite, config.ARQUIVO_MAX_BYTES = config.ARQUIVO_MAX_BYTES, 1000
 for path in ("/grande", "/grande_sem_tamanho"):
     try:
         tasks._baixa_anexo(DS, anexo(path, "23-Grande"))
         ok = False
     except tasks._AnexoInvalido as exc:
         ok = "limite" in str(exc)
-    check(ok, f"{path}: acima do teto (ANEXO_MAX_BYTES) vira falha, sem ler tudo para a memoria")
-config.ANEXO_MAX_BYTES = limite
+    check(ok, f"{path}: acima do teto (ARQUIVO_MAX_BYTES) vira falha, sem ler tudo para a memoria")
+config.ARQUIVO_MAX_BYTES = limite
 check(not any(n.startswith("23-") for n in os.listdir(storage.caminho(pasta()))), "nada gravado do arquivo grande")
 
 # ---------- 3. mesmo conteudo duas vezes na pasta do processo ----------
