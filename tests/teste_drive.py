@@ -7,7 +7,7 @@ import tempfile
 import uuid
 from pathlib import Path
 
-from app import config, routers, storage, tasks
+from app import config, routers, segredos, storage, tasks
 from app.database import SessionLocal, init_db
 from app.models import JobStatus, ScrapingJob
 
@@ -67,6 +67,12 @@ check(raiz != cfg_rclone.parent and raiz not in cfg_rclone.parents,
 antigo = Path(config.RCLONE_CONFIG_ANTIGO)
 antigo.parent.mkdir(parents=True, exist_ok=True)
 antigo.write_text('[gdrive]\ntype = drive\ntoken = {"refresh_token":"velho"}\n', encoding="utf-8")
+# pasta de segredos sem volume (imagem nova, compose antigo): copia, mas o original fica —
+# senao o segredo some na recriacao do conteiner e os outros conteineres nao o acham
+segredos._persistente = lambda caminho: False
+check(tasks.drive_conectado() and antigo.exists() and "velho" in cfg_rclone.read_text(encoding="utf-8"),
+      "segredos sem volume: autorizacao copiada e o original mantido")
+segredos._persistente = lambda caminho: True  # volume segredos-data (o compose desta versao)
 check(tasks.drive_conectado() and not antigo.exists() and "velho" in cfg_rclone.read_text(encoding="utf-8"),
       "autorizacao antiga migrada para a pasta de segredos (e apagada da pasta de arquivos)")
 routers.drive_desconectar()
