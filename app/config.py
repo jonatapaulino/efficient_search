@@ -127,6 +127,9 @@ ARQUIVO_MAX_BYTES = _int("ARQUIVO_MAX_BYTES", 1024 * 1024 * 1024)
 # Maior pagina/resposta lida para a memoria (HTML do crawl, API ou tabela da
 # coleta, pagina renderizada)
 RESPOSTA_MAX_BYTES = _int("RESPOSTA_MAX_BYTES", 100 * 1024 * 1024)
+# Downloads ".zip" de tarefas montados ao mesmo tempo no painel (cada um le
+# todos os arquivos da tarefa do disco); acima disso, "tente de novo"
+ZIP_SIMULTANEOS = max(1, _int("ZIP_SIMULTANEOS", 2))
 
 # Crawl diario das secretarias cadastradas (Beat). Desligue para rodar so as
 # coletas automaticas de dados abertos abaixo.

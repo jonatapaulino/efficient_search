@@ -11,6 +11,7 @@ google-api-python-client==2.201.0
 httpx==0.28.1
 websocket-client==1.7.0
 beautifulsoup4==4.15.0
+regex==2026.12.10
 pydantic==2.14.4
 openpyxl==3.1.2
 reportlab==5.0.1

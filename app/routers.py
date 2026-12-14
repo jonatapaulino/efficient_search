@@ -1,7 +1,8 @@
+import io
 import json
 import logging
 import os
-import tempfile
+import threading
 import time
 import uuid
 import zipfile
@@ -9,8 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.responses import FileResponse, Response
-from starlette.background import BackgroundTask
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi_pagination import Page
 from fastapi_pagination.ext.sqlalchemy import paginate
 from pydantic import BaseModel
@@ -202,9 +202,79 @@ def _cancela_job(s: Session, job_id: uuid.UUID):
     return {"job_id": job_id, "status": job.status, "pendentes_removidos": removidos}
 
 
+class _SaidaZip(io.RawIOBase):
+    """Destino do zipfile que so guarda os bytes ate o proximo pedaco ser
+    enviado (o zip sai enquanto e montado; sem arquivo temporario)."""
+
+    def __init__(self):
+        super().__init__()
+        self._partes: list[bytes] = []
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, b) -> int:
+        self._partes.append(bytes(b))
+        return len(b)
+
+    def tira(self) -> bytes:
+        out = b"".join(self._partes)
+        self._partes.clear()
+        return out
+
+
+# zips montados ao mesmo tempo (cada um le o disco inteiro da tarefa)
+_ZIPS = threading.BoundedSemaphore(config.ZIP_SIMULTANEOS)
+
+
+class _ZipEmPartes:
+    """Corpo do download: zip montado em partes de ate 1 MB lidas do disco. A
+    vaga em _ZIPS e devolvida no fim, se o navegador desistir no meio ou se o
+    envio nem comecar."""
+
+    def __init__(self, chaves: list[str]):
+        self.chaves = chaves
+        self._livre = False
+
+    def _devolve_vaga(self) -> None:
+        if not self._livre:
+            self._livre = True
+            _ZIPS.release()
+
+    def __del__(self):
+        self._devolve_vaga()
+
+    def __iter__(self):
+        try:
+            saida = _SaidaZip()
+            with zipfile.ZipFile(saida, "w", allowZip64=True) as zf:
+                for key in self.chaves:
+                    caminho = storage.caminho(key)
+                    try:
+                        info = zipfile.ZipInfo.from_file(caminho, arcname=key)
+                        arquivo = open(caminho, "rb")
+                    except OSError:
+                        log.warning("Arquivo ausente ao montar zip: %s", key)
+                        continue
+                    info.compress_type = zipfile.ZIP_DEFLATED if key.lower().endswith(".csv") else zipfile.ZIP_STORED
+                    with arquivo, zf.open(info, "w") as destino:
+                        for bloco in iter(lambda: arquivo.read(1024 * 1024), b""):
+                            destino.write(bloco)
+                            pedaco = saida.tira()
+                            if pedaco:
+                                yield pedaco
+                    yield saida.tira()
+            yield saida.tira()  # diretorio central do zip
+        finally:
+            self._devolve_vaga()
+
+
 @router.get("/jobs/{job_id}/download")
 def download_job(job_id: uuid.UUID, s: Session = Depends(get_session)):
-    """Zip com todos os arquivos (PDF/CSV) ja baixados do job."""
+    """Zip com todos os arquivos (PDF/CSV) ja baixados do job. Sai enquanto e
+    montado: antes o zip inteiro era gravado num arquivo temporario antes do
+    primeiro byte (o tamanho da tarefa em dobro no disco da API, e o navegador
+    esperando). No maximo ZIP_SIMULTANEOS ao mesmo tempo (429 acima disso)."""
     job = s.get(ScrapingJob, job_id)
     if job is None:
         raise HTTPException(404, "Job nao encontrado")
@@ -217,27 +287,21 @@ def download_job(job_id: uuid.UUID, s: Session = Depends(get_session)):
         )
         .distinct()
     ).scalars().all()
-    if not paths:
+    chaves = []
+    for mp in paths:
+        key = storage.chave(mp)
+        if storage.existe(key):
+            chaves.append(key)
+        else:
+            log.warning("Arquivo ausente ao montar zip: %s", key)
+    if not chaves:
         raise HTTPException(404, "Esta tarefa ainda nao tem arquivos baixados")
-    fd, tmp_path = tempfile.mkstemp(suffix=".zip")
-    os.close(fd)
-    try:
-        with zipfile.ZipFile(tmp_path, "w", allowZip64=True) as zf:
-            for mp in paths:
-                key = storage.chave(mp)
-                tipo = zipfile.ZIP_DEFLATED if key.lower().endswith(".csv") else zipfile.ZIP_STORED
-                if not storage.existe(key):
-                    log.warning("Arquivo ausente ao montar zip: %s", key)
-                    continue
-                zf.write(storage.caminho(key), arcname=key, compress_type=tipo)
-    except Exception:
-        os.remove(tmp_path)
-        raise
-    return FileResponse(
-        tmp_path,
-        media_type="application/zip",
-        filename=f"tarefa-{str(job_id)[:8]}.zip",
-        background=BackgroundTask(os.remove, tmp_path),
+    if not _ZIPS.acquire(blocking=False):
+        raise HTTPException(429, "Já há downloads em .zip em andamento — tente de novo em alguns minutos",
+                            headers={"Retry-After": "60"})
+    return StreamingResponse(
+        _ZipEmPartes(chaves), media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="tarefa-{str(job_id)[:8]}.zip"'},
     )
 
 
