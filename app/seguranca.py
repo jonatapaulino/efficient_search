@@ -13,10 +13,17 @@ iniciar coletas, trocar o e-mail de aviso, enviar pastas ao Drive. Duas regras:
    ser da mesma origem do painel: Origin igual ao Host (ou um nome de
    PAINEL_HOSTS) ou, sem Origin, Sec-Fetch-Site 'same-origin'/'none'. Sem
    nenhum dos dois cabecalhos nao e navegador (curl, scripts): passa.
+3. Nada que chega do conteiner do Chrome (Browserless) e atendido. Ele e o
+   unico que roda paginas de terceiros e divide uma rede com a API (que pede a
+   ele a pagina renderizada): pelo IP da API nessa rede o Host passa na regra
+   1, e um Chrome comprometido mandaria no painel. Ele so responde; nunca tem
+   motivo para chamar.
 """
+import asyncio
 import ipaddress
 import json
 import logging
+import time
 from urllib.parse import urlsplit
 
 from app import config
@@ -103,6 +110,67 @@ def motivo_recusa(metodo: str, cabecalhos: dict[str, str]) -> str | None:
     return None
 
 
+# ---------- pedidos vindos do conteiner do Chrome ----------
+
+_NAVEGADOR_TTL = 15.0  # segundos entre conferencias do endereco (o IP muda se o conteiner e recriado)
+_NAVEGADOR_ESPERA = 2.0  # teto da consulta de nome (fora do Docker o nome pode nem existir)
+_navegador: dict = {"ate": 0.0, "ips": frozenset()}
+_navegador_trava = asyncio.Lock()
+_RECUSA_NAVEGADOR = "Pedido recusado: o navegador de coleta não fala com o painel."
+
+
+def _ip_normal(texto: str | None) -> str | None:
+    """'::ffff:172.21.0.6' -> '172.21.0.6'. None se nao e um IP."""
+    if not texto:
+        return None
+    try:
+        ip = ipaddress.ip_address(texto.split("%", 1)[0])
+    except ValueError:
+        return None
+    return str(getattr(ip, "ipv4_mapped", None) or ip)
+
+
+async def _resolve(nome: str) -> list[str]:
+    infos = await asyncio.wait_for(
+        asyncio.get_running_loop().getaddrinfo(nome, None), _NAVEGADOR_ESPERA
+    )
+    return [info[4][0] for info in infos]
+
+
+async def _atualiza_navegador() -> None:
+    try:
+        nome = urlsplit(config.BROWSERLESS_URL).hostname
+    except ValueError:
+        nome = None
+    ips = set()
+    if nome:
+        try:
+            achados = await _resolve(nome)
+        except (OSError, asyncio.TimeoutError):
+            achados = []  # Chrome fora do ar ou sem Docker: nada a recusar
+        for bruto in achados:
+            ip = _ip_normal(bruto)
+            # Chrome na propria maquina (sem Docker): chega do mesmo endereco de
+            # quem usa o painel, nao da para separar
+            if ip and not ipaddress.ip_address(ip).is_loopback:
+                ips.add(ip)
+    _navegador["ips"] = frozenset(ips)
+    _navegador["ate"] = time.monotonic() + _NAVEGADOR_TTL
+
+
+async def vem_do_navegador(cliente: str | None) -> bool:
+    """O pedido chegou do conteiner do Chrome? `cliente` = endereco de quem
+    abriu a conexao. O endereco do Chrome e conferido a cada _NAVEGADOR_TTL."""
+    ip = _ip_normal(cliente)
+    if ip is None or ipaddress.ip_address(ip).is_loopback:
+        return False  # o proprio conteiner (healthcheck) ou cliente de teste
+    if time.monotonic() >= _navegador["ate"]:
+        async with _navegador_trava:
+            if time.monotonic() >= _navegador["ate"]:
+                await _atualiza_navegador()
+    return ip in _navegador["ips"]
+
+
 class ProtecaoDeOrigem:
     """Middleware ASGI (puro: nao mexe no corpo nem no streaming das respostas)."""
 
@@ -115,11 +183,16 @@ class ProtecaoDeOrigem:
         cab: dict[str, str] = {}
         for k, v in scope.get("headers") or ():
             cab.setdefault(k.decode("latin-1").lower(), v.decode("latin-1"))
-        motivo = motivo_recusa(scope.get("method", "GET"), cab)
+        cliente = scope.get("client")
+        if cliente and await vem_do_navegador(cliente[0]):
+            motivo = _RECUSA_NAVEGADOR
+        else:
+            motivo = motivo_recusa(scope.get("method", "GET"), cab)
         if motivo is None:
             return await self.app(scope, receive, send)
-        log.warning("Pedido recusado (%s %s, host=%s, origin=%s): %s", scope.get("method"),
-                    scope.get("path"), cab.get("host"), cab.get("origin"), motivo)
+        log.warning("Pedido recusado (%s %s, host=%s, origin=%s, de=%s): %s", scope.get("method"),
+                    scope.get("path"), cab.get("host"), cab.get("origin"),
+                    cliente[0] if cliente else None, motivo)
         corpo = json.dumps({"detail": motivo}, ensure_ascii=False).encode()
         await send({"type": "http.response.start", "status": 403, "headers": [
             (b"content-type", b"application/json; charset=utf-8"),

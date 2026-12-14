@@ -13,7 +13,7 @@ Sistema de coleta de dados públicos do Pará (Portal da Transparência, Diário
 | `beat` | build local | agendador |
 | `flower` | build local | monitor dos workers (opcional; senha em `FLOWER_BASIC_AUTH`) |
 
-O `browserless` fica numa rede própria (`navegador`) com a API e os workers que o chamam: o Chrome abre páginas de terceiros e não alcança o banco, as filas nem o Flower.
+O `browserless` fica numa rede própria (`navegador`) com a API e os workers que o chamam: o Chrome abre páginas de terceiros e não alcança o banco, as filas nem o Flower, e a API recusa qualquer pedido que chegue dele.
 
 **Recursos**: ~4 GB de RAM, 2–4 núcleos. Disco: o que for baixado (hoje ~18 GB, deve crescer para algumas centenas de GB).
 
