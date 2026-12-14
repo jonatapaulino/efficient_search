@@ -17,7 +17,7 @@ from typing import Iterator, Optional
 
 from app import coletores_comum as comum
 from app import config, http_client
-from app.erros import RespostaInvalida
+from app.erros import PaginaDeErro, RespostaInvalida
 
 log = logging.getLogger(__name__)
 
@@ -86,7 +86,7 @@ def _paginado(client, metodo, caminho, params=None, corpo=None, chave=None) -> I
         if j is None:  # HTTP 204
             if page == 0:
                 return
-            raise RespostaInvalida(f"{ctx}: pagina {page} sem conteudo (HTTP 204) no meio da paginacao")
+            raise PaginaDeErro(f"{ctx}: pagina {page} sem conteudo (HTTP 204) no meio da paginacao")
         if chave:
             if not isinstance(j, dict) or chave not in j:
                 raise RespostaInvalida(f"{ctx}: resposta sem '{chave}' ({comum._resumo_corpo(j)})")
@@ -107,7 +107,7 @@ def _paginado(client, metodo, caminho, params=None, corpo=None, chave=None) -> I
                 raise RespostaInvalida(f"{ctx}: pagina {page} sem 'last' nem 'totalPages'")
             last = page + 1 >= paginas
         if not itens and not last:
-            raise RespostaInvalida(f"{ctx}: a pagina {page} veio vazia sem ser a ultima")
+            raise PaginaDeErro(f"{ctx}: a pagina {page} veio vazia sem ser a ultima")
         yield from itens
         recebidas += len(itens)
         if last:

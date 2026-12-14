@@ -27,7 +27,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 
 from app import coletores_comum as comum
 from app import config, despesas, http_client
-from app.erros import RespostaInvalida
+from app.erros import ErroTransitorio, PaginaDeErro, RespostaInvalida
 from app.folha import _cached
 from app.storage import nome_arquivo_seguro
 
@@ -74,32 +74,6 @@ def _paged(url, params=None, size: int = PAGE_SIZE,
             c, url, params, tamanho=size, chave_tamanho=size_key,
             pausa_paginas=delay or 0, exige_linhas=exige_linhas,
         )
-
-
-def _month_key(row, *fields):
-    """Data do row ('dd/mm/aaaa' ou ISO 'aaaa-mm-dd[T...]') -> (ano, mes).
-    None se a linha nao traz a data (campo nulo/vazio). Formato desconhecido,
-    ou o campo ausente da linha (API mudou o nome) -> RespostaInvalida: antes
-    a linha sumia em silencio (datas ISO eram descartadas)."""
-    presente = False
-    for f in fields:
-        if f in row:
-            presente = True
-            ym = comum.ano_mes(row.get(f), f"campo {f}")
-            if ym is not None:
-                return ym
-    if not presente:
-        raise RespostaInvalida(f"linha sem o campo de data {'/'.join(fields)} (o formato da API mudou?)")
-    return None
-
-
-def _confere_datas(rotulo: str, lidas: int, sem_data: int, campo: str) -> None:
-    """Linhas com data nula nao entram em mes nenhum: avisa; se TODAS vierem
-    sem data, e mudanca de formato (nao 'sem dados')."""
-    if lidas and sem_data == lidas:
-        raise RespostaInvalida(f"{rotulo}: nenhuma das {lidas} linhas traz '{campo}'")
-    if sem_data:
-        log.warning("%s: %d de %d linhas sem '%s' (fora de qualquer periodo)", rotulo, sem_data, lidas, campo)
 
 
 def _sel(row, field, siglas) -> bool:
@@ -207,19 +181,17 @@ def transf_rec_orgaos(ano, mes):
 
 
 def transf_rec_iter(recorte, siglas):
+    """Le o ano inteiro e separa o mes pela data (dd/mm/aaaa ou ISO). Linha com
+    data absurda fica fora (aviso no log); a leitura so falha se a data sumir
+    ou mudar de formato na maioria das linhas (comum.ContaDatas)."""
     alvo = (recorte["ano"], recorte["mes"])
-    lidas = sem_data = 0
+    datas = comum.ContaDatas(f"Transf. recursos {recorte['ano']}", "dt_despesa")
     for row in _paged(f"{TR_BASE}/transferencia-recursos",
                       params={"ano": recorte["ano"]},
                       delay=config.FOLHA_PAGE_DELAY_SECONDS):
-        lidas += 1
-        ym = _month_key(row, "dt_despesa")
-        if ym is None:
-            sem_data += 1
-            continue
-        if ym == alvo and _sel(row, "orgao", siglas):
+        if datas.mes(row) == alvo and _sel(row, "orgao", siglas):
             yield row
-    _confere_datas(f"Transf. recursos {recorte['ano']}", lidas, sem_data, "dt_despesa")
+    datas.confere()
 
 
 # ============ RECEITAS (api-receitas-publicas) ============
@@ -325,29 +297,28 @@ def diarias_orgaos(ano, mes):
 
 def diarias_iter(recorte, siglas):
     """A API devolve as diarias mais recentes primeiro. A varredura para cedo
-    (depois de 3 paginas seguidas so com datas anteriores ao recorte) SO
-    enquanto essa ordem decrescente se confirma linha a linha; ao primeiro
-    sinal de outra ordem, varre ate a ultima pagina — o resultado nao depende
-    da ordem, so o tempo."""
+    depois de 3 paginas seguidas so com datas anteriores ao recorte — mas so
+    depois de ter passado por uma data do recorte (ou mais nova): numa API em
+    ordem crescente as primeiras paginas sao as antigas, e parar ali perderia
+    o recorte inteiro. Diaria cadastrada fora de ordem (data mais nova no meio
+    das antigas) so reinicia a contagem; antes, uma inversao qualquer fazia
+    ler as ~1.400 paginas da API em toda coleta."""
     ini = (recorte["ano_ini"], recorte["mes_ini"])
     fim = (recorte["ano_fim"], recorte["mes_fim"])
-    decrescente, anterior, antigas, lidas, sem_data = True, None, 0, 0, 0
+    datas = comum.ContaDatas("Diarias", "dt_diaria")
+    viu_recorte, antigas = False, 0
     for row in _paged(f"{DIA_BASE}/dados-diarios/filtro", delay=config.FOLHA_PAGE_DELAY_SECONDS):
-        lidas += 1
-        ym = _month_key(row, "dt_diaria")
+        ym = datas.mes(row)
         if ym is None:
-            sem_data += 1
             continue
-        if anterior is not None and ym > anterior and decrescente:
-            decrescente = False
-            log.info("Diarias: a API nao respondeu em ordem decrescente de data — varrendo todas as paginas")
-        anterior = ym
+        if ym >= ini:
+            viu_recorte = True
         if ini <= ym <= fim and _sel(row, "orgao", siglas):
             yield row
         antigas = antigas + 1 if ym < ini else 0
-        if decrescente and antigas >= _DIARIAS_PAGINAS_ANTIGAS * PAGE_SIZE:
+        if viu_recorte and antigas >= _DIARIAS_PAGINAS_ANTIGAS * PAGE_SIZE:
             break
-    _confere_datas("Diarias", lidas, sem_data, "dt_diaria")
+    datas.confere()
 
 
 # ============ SUPRIMENTO DE FUNDOS (api-suprimento-fundos) ============
@@ -616,6 +587,22 @@ PNCP_TAM_PAGINA = 200  # a consulta recusa (HTTP 400) tamanhos grandes (1000)
 # pncp-api fora do ar: depois de tantas falhas seguidas, as compras restantes
 # viram falha sem novo pedido (antes eram horas esperando timeout)
 PNCP_MAX_FALHAS_SEGUIDAS = 5
+
+
+def _pncp_fora_do_ar(e: BaseException) -> bool:
+    """Falha que indica o servico inteiro fora (rede, tempo esgotado, 502/503/
+    504/429/408, pagina de erro): conta para o disjuntor. Erro de UMA compra
+    (500 dela, outro 4xx, formato) nao conta — a ordem das compras e sempre a
+    mesma, e 5 compras quebradas seguidas deixariam as seguintes sem consulta
+    em toda coleta."""
+    if isinstance(e, PaginaDeErro):
+        return True
+    causa = e.__cause__ if isinstance(e, ErroTransitorio) and e.__cause__ is not None else e
+    if isinstance(causa, (httpx.TransportError, TimeoutError, ConnectionError)):
+        return True
+    if isinstance(causa, httpx.HTTPStatusError):
+        return causa.response.status_code in (408, 429, 502, 503, 504)
+    return False
 # extensoes de documento mantidas no nome do anexo; outra "extensao" ('Ata 01.2025')
 # e parte do titulo e o arquivo fica sem extensao (a tarefa poe a certa pelo conteudo)
 EXT_DOCUMENTO = {"pdf", "zip", "rar", "7z", "doc", "docx", "xls", "xlsx", "odt", "ods",
@@ -663,7 +650,7 @@ def _pncp_contratos_list(ano: int, cnpj: str) -> list[dict]:
                 )
                 if resp.status_code == 204:
                     if total_pag is not None and pagina <= total_pag:
-                        raise RespostaInvalida(f"{ctx}: pagina {pagina} de {total_pag} veio vazia (HTTP 204)")
+                        raise PaginaDeErro(f"{ctx}: pagina {pagina} de {total_pag} veio vazia (HTTP 204)")
                     return rows
                 d = comum.json_de(resp, f"{ctx} (pagina {pagina})")
                 rows += _data(d, f"{ctx} (pagina {pagina})")
@@ -674,7 +661,7 @@ def _pncp_contratos_list(ano: int, cnpj: str) -> list[dict]:
                     total_pag, total_reg = tp, d.get("totalRegistros")
                 if pagina >= tp:
                     if isinstance(total_reg, int) and len(rows) < total_reg:
-                        raise RespostaInvalida(f"{ctx}: {len(rows)} de {total_reg} contratos (resposta truncada)")
+                        raise PaginaDeErro(f"{ctx}: {len(rows)} de {total_reg} contratos (resposta truncada)")
                     return rows
                 pagina += 1
                 time.sleep(config.FOLHA_PAGE_DELAY_SECONDS)
@@ -783,7 +770,8 @@ def pncp_contratos_docs(recorte: dict, siglas: list | None):
                     falhas_seguidas = 0
                     log.info("pncp-api sem a compra %s (HTTP %d): sem anexos", ref, e.response.status_code)
                     continue
-                falhas_seguidas += 1
+                if _pncp_fora_do_ar(e):
+                    falhas_seguidas += 1
                 log.warning("pncp-api arquivos falhou p/ %s: %s", ref, e)
                 yield {"falha": f"PNCP compra {rotulo}: lista de anexos indisponivel ({comum._descricao(e)})"[:300]}
                 continue
@@ -850,7 +838,7 @@ def _diario_edicoes(ano: int) -> list[dict]:
         listagem = (re.search(rf"<title>[^<]*/pages/{ano}/?\s*</title>", html, re.IGNORECASE)
                     or "to parent directory" in html.lower())
         if not listagem:
-            raise RespostaInvalida(f"IOEPA {ano}: {url} nao devolveu a listagem de diretorio esperada")
+            raise PaginaDeErro(f"IOEPA {ano}: {url} nao devolveu a listagem de diretorio esperada")
         linhas = _DOE_LINHA.findall(html)
         links = re.findall(rf'HREF="/pages/{ano}/[^"]+\.pdf"', html, re.IGNORECASE)
         if len(linhas) < len(links):
@@ -907,7 +895,10 @@ def diario_docs(recorte, siglas):
 # orgao-pai e sem o campo da UG. Estes datasets quebram por UG: um arquivo por UG.
 # Ids de orgao/UG MUDAM por ano — sempre resolvidos pelo ano do recorte.
 DSP_ROOT = config.DESPESAS_API_BASE.removesuffix("/despesas")
-LIMITE_DSP_UG = 1000  # detalhamento/ug ignora qtdRegistros (conferido): limite so de seguranca
+# detalhamento/ug ignora qtdRegistros (conferido) e devolve tudo: o parametro
+# vai so por seguranca, e a resposta NAO e conferida contra ele (um orgao com
+# 1.000+ linhas no mes daria um falso "corte no limite")
+LIMITE_DSP_UG = 1000
 
 
 def _rotulos_unicos(itens):
@@ -1025,13 +1016,10 @@ def despesas_ug_iter(recorte, siglas):
         por_pai.setdefault(ug["id_orgao"], (ug["pai_nome"], []))[1].append(ug)
     for pai_nome, ugs in por_pai.values():
         por_nome = {transparencia._chave(u["nome"]): u for u in ugs}
-        rows = _limite(
-            _lista(
-                f"{DSP_ROOT}/despesas/detalhamento/ug",
-                {"ano": ano, "mesInicio": mes, "mesFim": mes, "qtdRegistros": LIMITE_DSP_UG,
-                 "orgao": pai_nome},
-            ),
-            LIMITE_DSP_UG, f"Despesas por UG de {pai_nome} {ano}/{mes:02d}",
+        rows = _lista(
+            f"{DSP_ROOT}/despesas/detalhamento/ug",
+            {"ano": ano, "mesInicio": mes, "mesFim": mes, "qtdRegistros": LIMITE_DSP_UG,
+             "orgao": pai_nome},
         )
         for row in rows:
             ug = por_nome.get(transparencia._chave(row.get("unidade_gestora")))

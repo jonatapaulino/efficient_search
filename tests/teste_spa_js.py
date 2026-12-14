@@ -39,9 +39,9 @@ check(spa_js.links_drive_em_js(JS_CONTRATOS) == {ID3: ""}, "id sem rotulo")
 
 url = spa_js.url_download(ID1, "Edital nº 01/2025 – Abertura")
 check(f"id={ID1}" in url and url.endswith(".pdf") and "nome=" in url and "2025" in url, "nome sem extensao ganha .pdf")
-check(spa_js.url_download(ID1, "Planilha 2025.xlsx").endswith("nome=Planilha_2025.xlsx"),
-      "nome com extensao conhecida NAO ganha .pdf (antes: 'Planilha_2025.xlsx.pdf')")
-check(spa_js.url_download(ID1, "Edital.PDF").endswith("nome=Edital.PDF"), "extensao em maiusculas tambem conta")
+check(spa_js.url_download(ID1, "Planilha 2025.xlsx").endswith("nome=Planilha_2025.xlsx.pdf")
+      and spa_js.url_download(ID1, "Edital.PDF").endswith("nome=Edital.PDF.pdf"),
+      "formato da URL mantido ('.pdf' sempre no fim): a URL e a chave de dedup dos documentos ja coletados")
 check(spa_js.url_download(ID1, "Ata 01.2025").endswith("nome=Ata_01.2025.pdf"), "'.2025' nao e extensao: ganha .pdf")
 check(spa_js.url_download(ID1).endswith("confirm=t"), "sem nome: sem 'nome=' na URL")
 

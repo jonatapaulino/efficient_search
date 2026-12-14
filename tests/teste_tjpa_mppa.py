@@ -62,6 +62,10 @@ e = erro_de(lambda: roda({1: "<html><body>Erro interno</body></html>"}))
 check(isinstance(e, RespostaInvalida),
       f"pagina 1 sem a tabela e sem o aviso do site -> RespostaInvalida (antes: 'sem dados'): {e!r}")
 
+e = erro_de(lambda: roda({1: "<html><style>.tabelaDados td{color:red}</style><body>Erro interno</body></html>"}))
+check(isinstance(e, RespostaInvalida),
+      f"'tabelaDados' so no CSS/JS de uma pagina de erro nao vale como 'sem servidores' (precisa da tabela): {e!r}")
+
 check(tjpa._numero("19.380,10") == 19380.1 and tjpa._numero("1.641") == 1641.0 and tjpa._numero("") is None,
       "TJPA: numeros pt-BR ('19.380,10', '1.641')")
 
