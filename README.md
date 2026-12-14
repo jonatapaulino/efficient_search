@@ -8,7 +8,7 @@
 
 Malha de web scraping distribuída, orientada a eventos, para extrair documentos (PDFs) de portais governamentais do Estado do Pará.
 
-Você cadastra secretarias, dispara raspagens (manual ou agendada) e os PDFs caem automaticamente em `downloads/<sigla>/<ano>/` — além de ficarem versionados no MinIO com deduplicação por SHA-256.
+Você cadastra secretarias, dispara raspagens (manual ou agendada) e os PDFs caem automaticamente em `downloads/<sigla>/<ano>/` — uma cópia só, com deduplicação por SHA-256 (o MinIO das primeiras versões não existe mais).
 
 ## Arquitetura
 
@@ -27,7 +27,7 @@ Você cadastra secretarias, dispara raspagens (manual ou agendada) e os PDFs cae
 ┌────────────┐   ┌──────────┐                           │
 │ PostgreSQL │   │   Beat   │                           ▼
 │ (metadados)│   │ (agenda) │              ┌─────────────────────────┐
-└────────────┘   └──────────┘              │ MinIO + downloads/ (PC) │
+└────────────┘   └──────────┘              │ downloads/ (uma cópia)  │
                                            └─────────────────────────┘
 ```
 
@@ -35,14 +35,13 @@ Você cadastra secretarias, dispara raspagens (manual ou agendada) e os PDFs cae
 |---|---|---|
 | `api` | FastAPI — REST + dashboard em `/ui` | 8000 |
 | `worker-discovery` | Navega páginas, extrai links PDF e links internos | — |
-| `worker-download` | Baixa PDFs, valida `%PDF-`, deduplica, grava MinIO + disco | — |
+| `worker-download` | Baixa PDFs, valida `%PDF-`, deduplica, grava na pasta de downloads; envia ao Drive (rclone) | — |
 | `worker-control` | Tarefas curtas de controle (agenda diária, reconciliador) na fila `q.control` — não esperam atrás do crawl | — |
 | `beat` | Dispara jobs para secretarias ativas (cron) | — |
 | `rabbitmq` | Filas `q.discovery`, `q.download` + DLX `q.dead` | 5672 / 15672 |
 | `postgres` | Metadados: secretarias, jobs, documentos, páginas | 5432 |
-| `minio` | Storage S3 dos binários | 9000 / 9001 |
-| `browserless` | Chrome headless p/ páginas com JS | 3000 |
-| `flower` | Monitor dos workers Celery | 5555 |
+| `browserless` | Chrome headless p/ páginas com JS — numa rede própria (`navegador`), sem acesso ao banco, às filas e ao Flower | 3000 |
+| `flower` | Monitor dos workers Celery (com senha: `FLOWER_BASIC_AUTH`) | 5555 |
 
 ## Subindo o sistema
 
@@ -53,24 +52,37 @@ git clone https://github.com/jonatapaulino/scraping-para.git
 cd scraping-para
 ```
 
-**Windows:** duplo clique em `iniciar.bat` (cria `.env` do exemplo se faltar, sobe tudo e abre o painel). `parar.bat` desliga.
+**Windows:** duplo clique em `iniciar.bat` (na primeira vez cria o `.env` com senhas aleatórias, sobe tudo e abre o painel). `parar.bat` desliga.
 
 **Manual:**
 
 ```bash
-cp .env.example .env   # ajuste se quiser
+cp .env.example .env   # troque as senhas (veja "Senhas") antes da primeira subida
 docker compose up -d --build
 ```
 
-Todas as portas ficam **só neste computador** (`127.0.0.1`) — ninguém na mesma rede Wi-Fi alcança o banco, o MinIO ou o painel. Para abrir o painel a outros aparelhos da rede, defina `PAINEL_BIND=0.0.0.0` no `.env` (o painel não tem login: só faça isso em rede confiável).
+Todas as portas ficam **só neste computador** (`127.0.0.1`) — ninguém na mesma rede Wi-Fi alcança o banco, as filas ou o painel. Para abrir o painel a outros aparelhos da rede, defina `PAINEL_BIND=0.0.0.0` no `.env` (o painel não tem login: só faça isso em rede confiável). Painel publicado com outro nome (túnel/proxy, ex.: Cloudflare Tunnel): ponha o nome em `PAINEL_HOSTS` — pedidos com nome desconhecido são recusados.
 
 | Acesso | URL | Login |
 |---|---|---|
 | **Painel** | http://localhost:8000/ui | — |
 | API docs | http://localhost:8000/docs | — |
-| MinIO console | http://localhost:9001 | minioadmin / minioadmin |
-| Flower | http://localhost:5555 | — |
-| RabbitMQ | http://localhost:15672 | scraper / scraper |
+| Flower | http://localhost:5555 | `FLOWER_BASIC_AUTH` do `.env` (sem ela, sem login) |
+| RabbitMQ | http://localhost:15672 | `RABBITMQ_USER` / `RABBITMQ_PASS` do `.env` |
+
+### Senhas
+
+O `.env.example` traz `scraper` como senha do RabbitMQ, do Postgres e do Chrome headless — a API avisa no log enquanto alguma continuar assim, e também quando o Flower está sem senha.
+
+- **Instalação nova**: troque `RABBITMQ_PASS`, `POSTGRES_PASSWORD` e `BROWSERLESS_TOKEN` **antes da primeira subida** e defina `FLOWER_BASIC_AUTH=usuario:senha`. No Windows, o `iniciar.bat` faz isso sozinho ao criar o `.env`.
+- **Instalação que já rodou**: o RabbitMQ e o Postgres gravam a senha na primeira subida — trocar só no `.env` quebra a conexão. Troque nos dois lados:
+  ```bash
+  docker compose exec rabbitmq rabbitmqctl change_password scraper '<nova>'
+  docker compose exec postgres psql -U scraper -d scraper -c "ALTER USER scraper PASSWORD '<nova>'"
+  # depois ponha as mesmas senhas no .env e recrie os serviços:
+  docker compose up -d
+  ```
+  `BROWSERLESS_TOKEN` e `FLOWER_BASIC_AUTH` mudam só no `.env` (+ `docker compose up -d`). Não deixe `FLOWER_BASIC_AUTH=` ativa com valor vazio: o Flower passa a recusar todo mundo.
 
 ## Como usar
 
@@ -81,7 +93,7 @@ Todas as portas ficam **só neste computador** (`127.0.0.1`) — ninguém na mes
 
 ### Filtro de PDFs (por fonte)
 
-Por padrão o crawl só baixa PDFs com cara de material financeiro (`CRAWL_PDF_ALLOW`: edital, contrato, convênio…). Portais de **folha/remuneração** etc. ficam de fora — nesses casos defina o filtro da fonte no painel (campo *PDFs* ao cadastrar, ou ✎ na tabela): vazio = padrão · `*` = todos os PDFs do site · ou uma regex (ex.: `remunera|inativ`). Vale a partir da próxima tarefa.
+Por padrão o crawl só baixa PDFs com cara de material financeiro (`CRAWL_PDF_ALLOW`: edital, contrato, convênio…). Portais de **folha/remuneração** etc. ficam de fora — nesses casos defina o filtro da fonte no painel (campo *PDFs* ao cadastrar, ou ✎ na tabela): vazio = padrão · `*` = todos os PDFs do site · ou uma regex (ex.: `remunera|inativ`). Vale a partir da próxima tarefa. Expressão com repetição aninhada que trava (ex.: `(a+)+`) é recusada ao salvar; e cada link tem um tempo máximo de conferência (um filtro lento não trava o worker).
 
 ### Fonte de dados genérica (qualquer site, sem código)
 
@@ -89,10 +101,10 @@ Para sites que não são só lista de PDFs — painel, seção **⚙ Fonte de da
 
 - **API / JSON**: a URL devolve JSON; a lista de registros é achada sozinha (ou informe o caminho, ex.: `dados.itens`). Objetos aninhados viram colunas (`a.b`).
 - **Página com tabela (HTML)**: vira linhas/colunas (a maior tabela da página, ou o seletor CSS informado). Links dentro das células ganham uma coluna extra `<coluna> (link)`. Marque *página com JavaScript* se a tabela só aparece com JS (usa o Chrome headless).
-- **Paginação**: ponha `{page}` na URL (`https://x/api?pagina={page}`); anda até vir vazia/repetida ou até *páginas*.
-- **Cabeçalhos** (avançado): `Authorization: Bearer …` etc.
+- **Paginação**: ponha `{page}` na URL (`https://x/api?pagina={page}`); anda até vir vazia/repetida ou até *páginas* (padrão **1**). Se parar no limite com a última página cheia, a tarefa avisa no painel ("parou no limite de N página(s)") — aumente *páginas*.
+- **Cabeçalhos** (avançado): `Authorization: Bearer …` etc. — vão só para o site da fonte (não seguem um redirecionamento para outro site).
 - Use **🔍 Testar** antes de salvar: mostra colunas e amostra sem gravar nada.
-- Saída: um CSV por coleta em `downloads/<sigla>/<ano>/<sigla>-<data_hora>.csv` + MinIO. Conteúdo idêntico ao da coleta anterior não gera arquivo novo.
+- Saída: um CSV por coleta em `downloads/<sigla>/<ano>/<sigla>-<data_hora>.csv`. Conteúdo idêntico ao da coleta anterior não gera arquivo novo. Célula que começa com `=`, `+`, `-`, `@` (fórmula no Excel) ganha um `'` na frente; números negativos ficam como estão.
 - Para rodar todo dia sozinha, use a **⏰ Agenda diária** da fonte (ver abaixo).
 
 ### Agenda diária por fonte
@@ -124,14 +136,14 @@ docker compose up -d --scale worker-discovery=4 --scale worker-download=8
 | `GET /api/v1/jobs/{id}/status` | Status e métricas do job |
 | `GET /api/v1/jobs` | Lista de jobs recentes |
 | `GET /api/v1/documents` | Paginado; filtros `secretaria_id`, `status_download` |
-| `GET /api/v1/documents/{id}/file` | Abre o PDF (proxy do MinIO) |
+| `GET /api/v1/documents/{id}/file` | Abre o PDF (da pasta de downloads) |
 | `GET/POST /api/v1/secretarias` | Lista / cadastra secretarias |
 | `PATCH /api/v1/secretarias/{id}` | Ativa/desativa, edita `url_base`, `max_depth` e `pdf_filtro` |
 | `DELETE /api/v1/secretarias/{id}` | Exclui a fonte e o histórico no banco (arquivos baixados ficam); recusa fontes do sistema e fontes com tarefa rodando |
 | `POST /api/v1/coletas/testar` | Pré-visualiza uma fonte genérica (1ª página, sem gravar): colunas + primeiras linhas |
 | `POST /api/v1/coletas` / `PUT /api/v1/coletas/{id}` | Cadastra / edita uma fonte genérica (`url`, `modo`, `caminho`, `max_paginas`, …) |
 | `POST /api/v1/jobs/{id}/cancel` | Cancela job em andamento (`CANCELLED`); descarta pendentes e as tarefas ainda na fila viram no-op |
-| `GET /api/v1/jobs/{id}/download` | `.zip` com todos os arquivos (PDF/CSV) baixados pelo job |
+| `GET /api/v1/jobs/{id}/download` | `.zip` com todos os arquivos (PDF/CSV) baixados pelo job — sai enquanto é montado; no máximo `ZIP_SIMULTANEOS` ao mesmo tempo (acima disso, 429 "tente de novo") |
 | `GET /api/v1/documents/{id}/file?download=true` | Baixa o arquivo (sem o parâmetro, abre no navegador) |
 | `POST /api/v1/dead-letters/requeue` | Republica a `q.dead` na fila original |
 | `GET /api/v1/transparencia/opcoes?dataset=` | Períodos publicados + órgãos do dataset |
@@ -148,18 +160,35 @@ docker compose up -d --scale worker-discovery=4 --scale worker-download=8
 | `DISCOVERY_DELAY_SECONDS` / `DOWNLOAD_DELAY_SECONDS` | `2` | Rate limit por worker |
 | `MAX_RETRIES` / `RETRY_BASE_SECONDS` | `5` / `120` | Backoff exponencial → DLX |
 | `CRAWL_DEDUP_HOURS` | `20` | Janela de dedup de páginas — após ela, re-raspa nas próximas rodadas |
-| `DOC_ORPHAN_HOURS` / `JOB_STALL_HOURS` | `8` / `24` | Reconciliador: PENDING/RUNNING além do limite → `FAILED` |
+| `DOC_ORPHAN_HOURS` / `JOB_STALL_HOURS` | `8` / `24` | Reconciliador: PENDING/RUNNING sem atividade além do limite → `FAILED` (só com as filas vazias) |
+| `ORPHAN_MAX_HOURS` | `72` | Acima disso o reconciliador age mesmo com fila cheia |
 | `RECONCILE_CRON` | `*/30 * * * *` | Frequência do reconciliador no Beat |
-| `LOCAL_EXPORT_DIR` | `/downloads` | Espelho local (mapeado p/ `./downloads` no host) |
+| `TAREFA_LIMITE_BRANDO_S` / `TAREFA_LIMITE_S` | `12600` / `13800` | Tempo máximo de uma tarefa (abaixo das 4 h do `consumer_timeout` do RabbitMQ); no brando ela fecha o que faz ou continua numa tarefa nova |
+| `MAX_CONTINUACOES` / `MAX_REENTREGAS` | `20` / `5` | Continuações de uma coleta longa / voltas à fila de uma mensagem que derruba o worker (depois: fila de erros) |
+| `DOWNLOADS_DIR` | `./downloads` | Pasta dos arquivos no computador/servidor (`ARQUIVOS_DIR` = a mesma vista de dentro dos containers; `LOCAL_EXPORT_DIR` é o nome antigo) |
+| `SEGREDOS_DIR` | `/segredos` | Autorização do Drive e senha do e-mail (volume `segredos-data`, fora da pasta de arquivos) |
 | `SEED_SECRETARIAS` | — | `SIGLA=url;SIGLA2=url2` p/ cadastrar no boot |
 | `PROXY_POOL` | — | Proxies separados por `;` ou `,` p/ discovery |
+| `DESTINOS_PERMITIDOS` | — | Destinos internos que a coleta PODE acessar (nomes, IPs ou CIDR separados por vírgula) — ver *Segurança* |
+| `ARQUIVO_MAX_BYTES` / `RESPOSTA_MAX_BYTES` | 1 GiB / 100 MB | Maior arquivo baixado / maior página ou resposta lida para a memória (acima: falha com o motivo). `ANEXO_MAX_BYTES` virou `ARQUIVO_MAX_BYTES` |
+| `ZIP_SIMULTANEOS` | `2` | Downloads `.zip` de tarefas ao mesmo tempo |
 | `PAINEL_BIND` | `127.0.0.1` | Endereço do painel; `0.0.0.0` abre para a rede local |
+| `PAINEL_HOSTS` | — | Nomes extras pelos quais o painel é aberto (túnel/proxy) |
+| `FLOWER_BASIC_AUTH` | — | `usuario:senha` do Flower |
+| `APP_UID` / `APP_GID` | — (root) | Roda os containers sem root com esse usuário (ver *Segurança*) |
 | `FOLHA_API_BASE` / `DESPESAS_API_BASE` | api-servidores… / api-despesas… | Endpoints das APIs da transparência |
 | `FOLHA_PAGE_SIZE` / `FOLHA_PAGE_DELAY_SECONDS` | `1000` / `1` | Tamanho de página e pausa entre páginas |
 | `GDRIVE_ENABLED` / `GDRIVE_ROOT_FOLDER_ID` | `false` / — | Espelho no Drive (ver seção) |
 | `GDRIVE_CREDENTIALS_PATH` | `/secrets/gdrive.json` | JSON da service account |
 
-## Espelho no Google Drive (opcional)
+## Google Drive
+
+Há duas formas, independentes:
+
+- **Enviar pelo painel (recomendado)** — seção *☁ Enviar para o Google Drive*: conecta uma conta Google uma vez (código do `rclone authorize "drive"`) e envia a pasta inteira ou a de um órgão para a pasta do Drive escolhida, só o que ainda não está lá. Passo a passo no [`GUIA-DE-USO.md`](GUIA-DE-USO.md). A autorização fica no volume `segredos-data` (`SEGREDOS_DIR`), fora da pasta de arquivos (que é a pasta enviada), e o envio só é aceito quando pedido pelo próprio painel — um site aberto no mesmo navegador não consegue disparar.
+- **Espelho automático por service account (antigo)** — descrito abaixo.
+
+### Espelho por service account
 
 Cada arquivo concluído também pode subir ao Google Drive, organizado por sigla:
 
@@ -175,7 +204,7 @@ Setup (uma vez):
 3. Copie o ID da pasta-raiz (na URL: `drive.google.com/drive/folders/<ID>`) para `GDRIVE_ROOT_FOLDER_ID` e ative `GDRIVE_ENABLED=true`
 4. `docker compose up -d --build` (recreate do worker-download)
 
-Comportamento: pastas por sigla são achadas/criadas automaticamente dentro da raiz; re-upload sobrescreve o arquivo de mesmo nome; falha no Drive **não** marca o documento como falho (MinIO + disco já garantem — o upload é best-effort e logado).
+Comportamento: pastas por sigla são achadas/criadas automaticamente dentro da raiz; re-upload sobrescreve o arquivo de mesmo nome; falha no Drive **não** marca o documento como falho (o arquivo já está na pasta de downloads — o upload é best-effort e logado).
 
 ## Dados abertos do Portal da Transparência
 
@@ -203,11 +232,11 @@ Indisponíveis (sem API alcançável — endpoints não respondem): `compras`, `
 - **Painel**: seção *Dados abertos* — escolha o dataset, o intervalo e os órgãos (ou todos) e clique *Coletar*
 - **Fila automática**: *➕ Pôr na fila* em vez de *Coletar* — as coletas rodam uma por vez, em ordem, e a próxima começa sozinha quando a anterior termina (`avancar_fila` no `worker-control`, a cada minuto). Falha não trava a fila; sem *recoletar*, partes que já deram certo são puladas e só as que falharam são refeitas. API: `GET/POST /api/v1/fila`, `DELETE /api/v1/fila/{id}`, `POST /api/v1/fila/limpar`
 - **Unidade = um CSV por órgão**: cada órgão selecionado gera um arquivo próprio; "todos" expande para **um CSV por órgão do período**
-- **Saída**: `downloads/<SIGLA>/<dataset>/<recorte>/<dataset>-<recorte>-<SIGLA>.csv` (UTF-8 com BOM) + MinIO — pasta por sigla, igual ao crawl de PDFs
+- **Saída**: `downloads/<SIGLA>/<dataset>/<recorte>/<dataset>-<recorte>-<SIGLA>.csv` (UTF-8 com BOM) — pasta por sigla, igual ao crawl de PDFs
   - a pasta usa a **sigla oficial** (a da API de despesas), sem acento nem espaço: nomes por extenso, siglas de outras APIs e apelidos (`PCPA`, `Casa Civil`, `FSCMP`…) caem na mesma pasta. A tabela `APELIDOS` em `app/transparencia.py` lista as equivalências
   - datasets sem órgão ou varredura única (`diarias` com "todos") → `downloads/<dataset>/<recorte>/`
   - as colunas do CSV são a união de todas as linhas (campo que só aparece em parte dos registros não é descartado)
-  - órgão sem nenhum registro no período fica como **Sem dados** (não conta como falha)
+  - órgão sem nenhum registro no período fica como **Sem dados** (não conta como falha). Resposta fora do formato esperado, página de erro ou API fora do ar contam como **falha** com o motivo — não como "sem dados"
 - **Documentos PDF**: `transf_voluntarias` também baixa termo + plano de trabalho de cada convênio em `<SIGLA DO CONCEDENTE>/transf_voluntarias/documentos/<nº convênio>/{termo,plano_trabalho}.pdf` (dedup por hash quando os dois ids apontam pro mesmo arquivo)
 - **Dedup**: cada (dataset × mês × seleção) é um documento — recoletar exige marcar *recoletar*
 - A fonte aparece como `TRANSPARENCIA` (tipo `api`) — não entra nas rodadas de crawl do Beat
@@ -222,15 +251,25 @@ Indisponíveis (sem API alcançável — endpoints não respondem): `compras`, `
 - **Re-crawl**: páginas deduplicadas expiram após `CRAWL_DEDUP_HOURS` — rodadas agendadas descobrem documentos novos em páginas já conhecidas
 - **Cancelar**: interrompe também os loops longos (PDFs anexos do Diário/PNCP/convênios); documentos que já tinham arquivo continuam como baixados
 - **Sem baixar de novo**: com *recoletar*, o PDF só é baixado se o site informar tamanho/data diferentes (requisição `HEAD`); fonte excluída e recadastrada reaproveita os arquivos já guardados (mesmo tamanho) em vez de duplicar
-- **Retry**: 5 tentativas com backoff `120s × 2ⁿ` (máx. 1h); 4xx é falha terminal; falhas de MinIO/rede também são retriáveis
+- **Retry**: 5 tentativas com backoff `120s × 2ⁿ` (máx. 1h); 4xx é falha terminal; falhas de rede também são retriáveis
 - **DLX**: tarefas esgotadas vão para `q.dead` (visível no painel, reprocessável pelo botão *reprocessar*)
 - **Reconciliador**: task periódica do Beat marca documentos `PENDING` órfãos e jobs `RUNNING` zumbis (sem nenhuma atividade há `JOB_STALL_HOURS`) como `FAILED` — coletas longas que seguem trabalhando não são interrompidas
-- **Coleta genérica**: não acessa endereços internos (serviços do próprio sistema, `localhost`, `host.docker.internal`, 169.254.x) — nem por redirecionamento
+- **Tarefas longas**: limite de tempo abaixo do `consumer_timeout` do RabbitMQ; anexos que não couberem continuam numa tarefa nova (os já baixados são pulados)
+- **Tetos**: arquivo maior que `ARQUIVO_MAX_BYTES` ou página maior que `RESPOSTA_MAX_BYTES` vira falha com o motivo, em vez de encher o disco/a memória
+- **Re-download**: arquivo que mudou no site e cujo arquivo antigo é usado por outro documento (cópia idêntica) ganha um caminho próprio (`…__v<hash>.pdf`) — o do outro não é sobrescrito
 - **JS**: páginas sem links no HTML bruto são rerenderizadas via Browserless
+
+## Segurança
+
+- **Sem acesso à rede interna**: crawl, downloads, coleta genérica e o Chrome headless não acessam os serviços do próprio sistema (rabbitmq, postgres, flower, a rede do Docker), `localhost`, `host.docker.internal` nem os metadados da nuvem (169.254.x) — nem por redirecionamento, nem por DNS que aponte para dentro. A intranet comum (10.x, 172.16–31.x, 192.168.x fora da rede do Docker) continua liberada. Destino interno que **deve** ser coletado: `DESTINOS_PERMITIDOS` no `.env`.
+- **Painel**: recusa pedidos de outros sites (proteção contra CSRF) e nomes desconhecidos (`PAINEL_HOSTS`); não tem login — publique só atrás de túnel/proxy com autenticação.
+- **Segredos** (autorização do Drive, senha do e-mail) ficam no volume `segredos-data`, fora da pasta de arquivos (que é servida e enviada ao Drive). O token do Chrome headless não aparece nas mensagens de erro.
+- **Containers sem root (opcional)**: com `APP_UID`/`APP_GID` no `.env` (no servidor: `id -u` / `id -g`), os containers rodam com esse usuário; na primeira subida os arquivos de `downloads/` e dos segredos passam para esse dono (pode demorar com muitos arquivos). O `./secrets/gdrive.json` (service account) precisa ser legível por ele. Sem as variáveis, tudo roda como root, como antes.
+- **Explorador de arquivos do servidor** (`ferramentas/explorar_arquivos.py`): só leitura, só pelo próprio computador (túnel SSH), sem pastas ocultas e com HTML/SVG só como download.
 
 ## Juntar pastas de órgão duplicadas (uma vez, após atualizar)
 
-Versões antigas criavam pastas diferentes para o mesmo órgão (`IDEFLORBIO`, `IDEFLOR_-_BIO`, nomes com acento quebrado como `AG_NCIA_...`). O script abaixo junta tudo na pasta da sigla oficial — no MinIO, em `downloads/` e no banco. Ele **só simula** sem `--aplicar` e nunca sobrescreve um arquivo diferente (conflitos ficam onde estão e aparecem no relatório):
+Versões antigas criavam pastas diferentes para o mesmo órgão (`IDEFLORBIO`, `IDEFLOR_-_BIO`, nomes com acento quebrado como `AG_NCIA_...`). O script abaixo junta tudo na pasta da sigla oficial — em `downloads/` e no banco (o banco é atualizado antes de cada arquivo sair do lugar; se cair no meio, rode de novo). Ele **só simula** sem `--aplicar` e nunca sobrescreve um arquivo diferente (conflitos ficam onde estão e aparecem no relatório):
 
 ```bash
 docker compose exec worker-download python -m app.juntar_pastas            # mostra o plano
@@ -241,19 +280,25 @@ docker compose exec worker-download python -m app.juntar_pastas --aplicar  # exe
 
 ```
 app/
-├── main.py          # FastAPI: app, /ui estático
+├── main.py          # FastAPI: app, /ui estático, avisos de senha padrão
+├── entrada.py       # ENTRYPOINT da imagem (opção de rodar sem root)
 ├── routers.py       # contratos /api/v1
 ├── celery_app.py    # Celery + beat schedule
 ├── tasks.py         # discover_page / download_document / datasets / coleta
+├── coletores_comum.py # requisição com novas tentativas, paginação, erros dos coletores
+├── rede.py          # bloqueio de destinos internos (crawl, downloads, Chrome)
+├── seguranca.py     # painel: origem e Host dos pedidos
+├── segredos.py      # autorização do Drive e senha do e-mail (fora da pasta de arquivos)
 ├── juntar_pastas.py # manutenção: junta pastas de órgão duplicadas
 ├── models.py        # secretaria, scraping_job, documento (SQLAlchemy)
 ├── broker.py        # declaração das filas + DLX
-├── storage.py       # MinIO
-├── http_client.py   # httpx + proxies + User-Agent
+├── storage.py       # pasta de downloads (gravação atômica)
+├── http_client.py   # httpx + proxies + User-Agent + tetos de tamanho
 └── static/          # dashboard (HTML/CSS/JS vanilla)
 docker-compose.yml   # 9 serviços
-iniciar.bat          # sobe a stack + abre o painel
+iniciar.bat          # sobe a stack + abre o painel (1ª vez: .env com senhas novas)
 parar.bat            # desliga (dados mantidos)
+ferramentas/         # explorador de arquivos do servidor, criação do .env
 testsite/            # fixture p/ teste E2E local
 ```
 
@@ -261,6 +306,7 @@ testsite/            # fixture p/ teste E2E local
 
 ```bash
 cd testsite && python -m http.server 8899   # terminal 1
+# no .env: DESTINOS_PERMITIDOS=host.docker.internal (destino interno, bloqueado por padrão) e docker compose up -d
 # painel: cadastrar TESTE → http://host.docker.internal:8899/index.html, disparar
 # esperado: 2 URLs → 1 objeto físico (dedup por hash)
 ```
