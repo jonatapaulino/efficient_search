@@ -60,6 +60,21 @@ avisos.clear()
 n = entrada.ajusta_dono(str(base), st.st_uid + 1000, st.st_gid + 1000, chown=chown_recusa, avisa=avisos.append)
 check(n == 5 and any("AVISO" in a and "1 item" in a for a in avisos), f"item que nao muda vira aviso, nao erro: {avisos}")
 check(entrada.ajusta_dono(str(base / "nao-existe"), 1, 1, chown=chown_recusa) == 0, "pasta inexistente: nada a fazer")
+u2, g2 = st.st_uid + 1000, st.st_gid + 1000
+check(not list(base.glob(".dono-*")), "passada com erro: sem marcador (a proxima confere tudo de novo)")
+
+# marcador: depois de uma passada inteira sem erro, so a pasta e o primeiro nivel
+trocados.clear()
+entrada.ajusta_dono(str(base), u2, g2, chown=lambda p, u, g: trocados.append(p), avisa=avisos.append)
+check((base / f".dono-{u2}-{g2}").exists() and len(trocados) == 6, "passada inteira sem erro grava o marcador")
+trocados.clear()
+n = entrada.ajusta_dono(str(base), u2, g2, chown=lambda p, u, g: trocados.append(p), avisa=avisos.append)
+check(n == 3 and sorted(trocados) == sorted([str(base), str(base / "sec"), str(base / ".drive")]),
+      f"com o marcador: so a pasta e o primeiro nivel (nao percorre os arquivos): {n}")
+trocados.clear()
+entrada.ajusta_dono(str(base), st.st_uid, st.st_gid, chown=lambda p, u, g: trocados.append(p), avisa=avisos.append)
+check(not (base / f".dono-{u2}-{g2}").exists() and (base / f".dono-{st.st_uid}-{st.st_gid}").exists(),
+      "outro APP_UID: apaga o marcador antigo e percorre tudo")
 
 # ---------- main ----------
 chamadas = []
@@ -83,6 +98,9 @@ check(c == [("usuario", 1000, 1001), ("exec", "celery", ["celery", "-A", "app.ce
       and env["HOME"] == "/tmp", f"com APP_UID: larga o root ANTES de executar, HOME gravavel ({c})")
 check(roda({"APP_UID": "1000"}, euid=1000) == [("exec", "celery", ["celery", "-A", "app.celery_app", "beat"])],
       "ja sem root (ex.: docker run --user): so executa")
+check((base / ".dono-1000-1001").exists(), "com APP_UID: marcador da passada inteira")
+roda({})
+check(not list(base.glob(".dono-*")), "subida como root (sem APP_UID): apaga o marcador (o root vai gravar arquivos)")
 e = erro_de(lambda: entrada.main([], env={}))
 check(isinstance(e, SystemExit), "sem comando: erro de uso")
 
