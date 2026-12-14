@@ -11,7 +11,9 @@ Sistema de coleta de dados públicos do Pará (Portal da Transparência, Diário
 | `api` | build local | painel web + API (porta 8000) |
 | `worker-discovery`, `worker-download`, `worker-control` | build local | coletores |
 | `beat` | build local | agendador |
-| `flower` | build local | monitor dos workers (opcional) |
+| `flower` | build local | monitor dos workers (opcional; senha em `FLOWER_BASIC_AUTH`) |
+
+O `browserless` fica numa rede própria (`navegador`) com a API e os workers que o chamam: o Chrome abre páginas de terceiros e não alcança o banco, as filas nem o Flower.
 
 **Recursos**: ~4 GB de RAM, 2–4 núcleos. Disco: o que for baixado (hoje ~18 GB, deve crescer para algumas centenas de GB).
 
@@ -26,15 +28,26 @@ cp .env.example .env
 
 No `.env`, ajuste:
 ```bash
-# senhas novas (instalação limpa: pode e deve trocar as padrão)
+# senhas novas (instalação limpa: pode e deve trocar as padrão). Só letras e
+# números (vão dentro de URLs). Gerar: openssl rand -hex 18
 POSTGRES_PASSWORD=<senha forte>
 RABBITMQ_PASS=<senha forte>
 BROWSERLESS_TOKEN=<token qualquer>
+FLOWER_BASIC_AUTH=admin:<senha forte>
 
 # pasta onde os arquivos baixados ficam (ÚNICA cópia). Ideal: um diretório
 # que o usuário jonata enxergue na home dele, para acompanhar os arquivos.
 DOWNLOADS_DIR=/caminho/no/host/jonata/scraper-downloads
+
+# containers sem root, com o dono da pasta acima (recomendado em instalação nova):
+APP_UID=<saída de id -u do dono da pasta>
+APP_GID=<saída de id -g do dono da pasta>
+
+# painel publicado por túnel/proxy com outro nome (ex.: Cloudflare Tunnel):
+PAINEL_HOSTS=painel-jonata.npca.tec.br
 ```
+
+As senhas do Postgres e do RabbitMQ são gravadas por eles na **primeira** subida: numa instalação que já rodou, trocar só no `.env` quebra a conexão — veja "Senhas" no README.
 
 Subir (imagem publicada pelo CI; troque por `--build` para montar localmente):
 ```bash
@@ -43,8 +56,12 @@ curl -s localhost:8000/health    # {"status":"ok", ...}
 ```
 
 O painel fica em `http://127.0.0.1:8000/ui` **na própria máquina**. Ele **não tem login**, então não deve ser exposto sem proteção. Para o usuário acessar, escolha uma das opções:
-- **Cloudflare Tunnel + Access** (como já é feito com o SSH): publicar `http://localhost:8000` num hostname, por exemplo `painel-jonata.npca.tec.br`, protegido por uma política do Access só para o e-mail dele;
+- **Cloudflare Tunnel + Access** (como já é feito com o SSH): publicar `http://localhost:8000` num hostname, por exemplo `painel-jonata.npca.tec.br`, protegido por uma política do Access só para o e-mail dele. **Ponha esse nome em `PAINEL_HOSTS`** — o painel recusa pedidos com nomes que não conhece;
 - ou deixar a porta 8000 acessível a partir do container SSH dele, que então acessa por túnel SSH (`ssh -L 8000:<host>:8000 ...`).
+
+**Coleta de endereços internos**: o sistema não acessa a rede do Docker, `localhost`, `host.docker.internal` nem metadados da nuvem. Se algum portal a coletar estiver na rede interna do servidor, libere-o em `DESTINOS_PERMITIDOS` (nomes, IPs ou CIDR, separados por vírgula).
+
+**Explorador de arquivos** (`http://localhost:8001` pelo `abrir-painel-servidor.bat`): a cópia que roda no servidor é `~/scraper-explorar.py`. Ao atualizar o sistema, copie de novo `ferramentas/explorar_arquivos.py` para lá (ele não vem na imagem).
 
 ## Operação
 - **Versão**: cada versão publicada tem uma Release no GitHub (com o que mudou) e uma imagem `ghcr.io/jonatapaulino/scraping-para:X.Y.Z`. A versão em uso aparece no topo do painel e no `/health`.
@@ -54,10 +71,13 @@ O painel fica em `http://127.0.0.1:8000/ui` **na própria máquina**. Ele **não
   ./deploy/atualizar.sh 1.5.0    # versão específica (também para voltar atrás)
   ```
   O script só **baixa**: a imagem do ghcr.io e o compose da tag. Ele confere o `/health` e, se a versão nova não ficar saudável em ~2 min, **volta sozinho** para a anterior. Nada é exposto: não há webhook, Watchtower nem acesso de fora.
+- **Voltar para uma versão anterior às correções de segurança** (as que guardam a conexão do Google e a senha do e-mail no volume `segredos-data`): a versão antiga procura esses dados no lugar antigo e não acha — depois de voltar, **conecte a conta Google de novo** no painel e **redigite a senha do e-mail** em *Envios e avisos* → *Aviso por e-mail*. O banco continua compatível (as mudanças nele só acrescentam colunas e tabelas).
+- **Mudanças de configuração nesta versão**: `ANEXO_MAX_BYTES` passou a se chamar `ARQUIVO_MAX_BYTES` (vale para todos os arquivos baixados; padrão 1 GiB); destinos internos passaram a ser bloqueados (veja `DESTINOS_PERMITIDOS` acima).
 - **Primeira vez com o script**: `git pull` para trazê-lo, depois `./deploy/atualizar.sh`.
 - **Reinício**: todos os serviços usam `restart: unless-stopped` e voltam sozinhos depois de um reboot.
 - **Logs**: `docker compose logs -f api worker-download`.
-- **Parar**: `docker compose down`. Os dados ficam nos volumes `postgres-data`/`rabbitmq-data` e na pasta `DOWNLOADS_DIR`.
+- **Parar**: `docker compose down`. Os dados ficam nos volumes `postgres-data`/`rabbitmq-data`/`segredos-data` e na pasta `DOWNLOADS_DIR`.
+- **Avisos de segurança no log da API** ao subir ("senha padrão", "Flower sem senha"): veja "Senhas" no README.
 
 ## Migração dos dados que já existem
 Depois de subir, o banco e os arquivos atuais vêm do computador do Jonatã (um dump do Postgres e a pasta `downloads/`). Isso é feito em conjunto, num segundo momento.

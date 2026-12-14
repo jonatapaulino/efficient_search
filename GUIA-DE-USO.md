@@ -90,12 +90,12 @@ Marque a caixa da fonte e escolha o horário (Brasília). **Nada roda sozinho se
 
 ## Acompanhar e controlar
 - **Progresso das tarefas** (topo): barra de cada tarefa. **cancelar** interrompe (o que já baixou fica); **×** tira da lista.
-- **Tarefas recentes**: **⬇ zip** baixa tudo da tarefa.
+- **Tarefas recentes**: **⬇ zip** baixa tudo da tarefa (o download começa na hora, enquanto o zip é montado). Se aparecer "Já há downloads em .zip em andamento", espere alguns minutos e tente de novo.
 - **Documentos**: cada arquivo tem ⬇ para baixar.
 - **Fila de erros**: botão *reprocessar* tenta de novo.
 
 ## Onde ficam os arquivos
-`downloads/<sigla>/<ano>/…` no computador (e cópia no MinIO, console em http://localhost:9001). A pasta `downloads/` não vai para o GitHub: **faça backup dela** se os arquivos forem importantes.
+`downloads/<sigla>/<ano>/…` no computador — é a **única cópia** (não há mais MinIO). A pasta `downloads/` não vai para o GitHub: **faça backup dela** (ou envie ao Drive) se os arquivos forem importantes. A conexão com o Google e a senha do e-mail ficam guardadas à parte, fora dessa pasta.
 
 ## Problemas comuns
 | Sintoma | O que fazer |
@@ -105,7 +105,10 @@ Marque a caixa da fonte e escolha o horário (Brasília). **Nada roda sozinho se
 | **Testar** deu erro | leia a mensagem: costuma ser URL errada, "não é JSON" (use *tabela*) ou caminho inexistente |
 | Tarefa travada | **cancelar** e rodar de novo |
 | Falhas na lista | card **Falhas → ver e resolver**: mostra o motivo de cada uma. **↻ Tentar de novo o que dá** refaz o que pode dar certo (vira uma tarefa com barra em "Coleta agora"); **🗑 Descartar links quebrados** tira da lista o que não tem jeito. Itens **Sem dados** não são falha: o órgão não publicou nada |
-| Coleta: "Endereço interno bloqueado" | a URL aponta para o próprio computador/sistema — por segurança isso não é permitido |
+| "Endereço interno bloqueado por segurança" | a URL (ou um redirecionamento dela) aponta para o próprio computador/sistema — por segurança isso não é permitido. Se for um portal da rede interna que **deve** ser coletado, um técnico libera em `DESTINOS_PERMITIDOS` no `.env` |
+| Coleta terminou com "atenção: parou no limite de N página(s)" | o site pode ter mais páginas: aumente **páginas** na fonte (✎ config) e rode de novo |
+| "arquivo maior que o limite…" / "passou de … MB" | o arquivo ou a página passou do teto de tamanho (`ARQUIVO_MAX_BYTES` / `RESPOSTA_MAX_BYTES` no `.env`) |
+| "Filtro lento demais" ao salvar o filtro de PDFs | a expressão tem repetição aninhada, como `(a+)+` — simplifique (ex.: `remunera\|inativ`) |
 | Mudou o site e parou de achar PDFs | aumente a **profundidade** ou ajuste o **filtro** |
 
 ## Quando ainda precisa de ajuda técnica
