@@ -21,7 +21,9 @@ services:
       # processo vagar, ~4 h) + a execucao (~4 h) + uma nova tentativa agendada (1 h)
       RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS: "-rabbit consumer_timeout 43200000"
     healthcheck:
-      test: rabbitmq-diagnostics -q ping
+      # 'ping' ja responde com a porta 5672 ainda fechada: a API e os workers
+      # subiam cedo demais e comecavam com 'Connection refused'
+      test: rabbitmq-diagnostics -q check_port_connectivity
       interval: 10s
       timeout: 5s
       retries: 10
