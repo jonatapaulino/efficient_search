@@ -8,6 +8,7 @@ import io
 import json
 import threading
 import uuid
+import zipfile
 from urllib.parse import parse_qs, urlparse
 
 import httpx
@@ -163,6 +164,14 @@ def planilha_xlsx() -> bytes:
     return out.getvalue()
 
 
+def zip_grande() -> bytes:
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("base_2026.csv", b"uf;n\n" + b"".join(b"%s;%d\n" % (b"PA" if i % 3 else b"AM", i * 7919) for i in range(30_000)))
+    return out.getvalue()
+
+
+ZIP_GRANDE = zip_grande()
 CSV_LATIN = "Relatório de teste;\n\nUF;Município;valor;\nPA;Belém;1,5;\nAM;Manaus;2;\nPA;Santarém;3;\n".encode("cp1252")
 XLSX = planilha_xlsx()
 pedidos: list[dict] = []
@@ -210,6 +219,8 @@ class Site(http.server.BaseHTTPRequestHandler):
             return self._manda(CSV_LATIN, "text/csv")
         if u.path == "/planilha":
             return self._manda(XLSX, "application/octet-stream")
+        if u.path == "/grande.zip":
+            return self._manda(ZIP_GRANDE, "application/zip")
         if u.path == "/grande.csv":
             return self._manda(b"a;b\n" + b"".join(b"%d;x\n" % i for i in range(40_000)), "text/csv")
         if u.path == "/baixar":  # sem extensao no endereco: o nome vem do Content-Disposition
@@ -343,6 +354,15 @@ check(1000 < t["total_na_pagina"] < 40_000 and t["linhas"][0] == {"a": "0", "b":
 e = erro_de(lambda: coleta.testar(coleta.ColetaConfig(url=f"{B}/planilha", modo="planilha")) if not
             setattr(coleta, "PREVIA_MAX_BYTES", 2000) else None)
 check(isinstance(e, ValueError) and "pré-visualização" in str(e), f"Testar com planilha maior que o teto da previa: avisa ({e})")
+coleta.PREVIA_MAX_BYTES = len(ZIP_GRANDE) // 2
+t = coleta.testar(coleta.ColetaConfig(url=f"{B}/grande.zip", modo="planilha", filtro="uf = PA"))
+check(1000 < t["total_na_pagina"] < 20_000 and t["parcial"] and t["colunas"] == ["uf", "n"]
+      and any("'base_2026.csv'" in a for a in t["avisos"]),
+      f"Testar com .zip maior que o teto da previa: mostra o comeco do CSV de dentro, com o filtro ({t['total_na_pagina']} "
+      f"linhas; {t['avisos']})")
+coleta.PREVIA_MAX_BYTES = antes_b
+r = coleta_de(url=f"{B}/grande.zip", modo="planilha", filtro="uf = PA")
+check(len(r) == 20_000, f"e a coleta de verdade le o arquivo inteiro ({len(r)} linhas do filtro)")
 coleta.PREVIA_MAX_BYTES, coleta.PREVIA_MAX_LINHAS = antes_b, 500
 t = coleta.testar(coleta.ColetaConfig(url=f"{B}/grande.csv", modo="planilha"))
 check(t["total_na_pagina"] == 500 and t["parcial"], "Testar para de ler no teto de linhas e marca como parcial")

@@ -151,6 +151,7 @@ class ColetaConfig(BaseModel):
     _achado: list = PrivateAttr(default_factory=list)
     # a pre-visualizacao leu so o comeco de um arquivo maior que o teto dela
     _cortado: bool = PrivateAttr(default=False)
+    _notas: list = PrivateAttr(default_factory=list)  # o que ela leu, nesse caso
 
     @field_validator("url")
     @classmethod
@@ -603,7 +604,7 @@ def _linhas_do_arquivo(cfg: ColetaConfig, url: str, corpo: str, previa: bool) ->
     tmp, cortado = _uma_vez_mais(baixa)
     cfg._cortado = cfg._cortado or cortado
     try:
-        yield from planilha.linhas(tmp, cfg.caminho, cfg.linha_cabecalho, incompleto=cortado)
+        yield from planilha.linhas(tmp, cfg.caminho, cfg.linha_cabecalho, incompleto=cortado, notas=cfg._notas)
     finally:
         tmp.close()
 
@@ -785,10 +786,12 @@ def testar(cfg: ColetaConfig, amostra: int = 15) -> dict:
     avisos: list[str] = []
     linhas, parcial = [], False
     cfg._cortado = False
+    cfg._notas.clear()
     for linha in _linhas(cfg, 1, 0, avisos, previa=True):
         linhas.append(linha)
         if len(linhas) >= PREVIA_MAX_LINHAS:
             parcial = True
             break
+    avisos.extend(n for n in cfg._notas if n not in avisos)
     return {"colunas": _colunas(linhas), "linhas": linhas[:amostra], "total_na_pagina": len(linhas),
             "combinacoes": len(combinacoes(cfg)), "parcial": parcial or cfg._cortado, "avisos": avisos}
