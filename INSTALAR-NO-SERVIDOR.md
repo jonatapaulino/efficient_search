@@ -73,6 +73,11 @@ O painel fica em `http://127.0.0.1:8000/ui` **na própria máquina**. Ele **não
   O script só **baixa**: a imagem do ghcr.io e o compose da tag. Ele confere o `/health` e, se a versão nova não ficar saudável em ~2 min, **volta sozinho** para a anterior. Nada é exposto: não há webhook, Watchtower nem acesso de fora.
 - **Voltar para uma versão anterior às correções de segurança** (as que guardam a conexão do Google e a senha do e-mail no volume `segredos-data`): a versão antiga procura esses dados no lugar antigo e não acha — depois de voltar, **conecte a conta Google de novo** no painel e **redigite a senha do e-mail** em *Envios e avisos* → *Aviso por e-mail*. O banco continua compatível (as mudanças nele só acrescentam colunas e tabelas).
 - **Mudanças de configuração nesta versão**: `ANEXO_MAX_BYTES` passou a se chamar `ARQUIVO_MAX_BYTES` (vale para todos os arquivos baixados; padrão 1 GiB); destinos internos passaram a ser bloqueados (veja `DESTINOS_PERMITIDOS` acima).
+- **Antes de atualizar uma instalação que já roda para esta versão**:
+  - painel aberto por um nome (Cloudflare Tunnel, proxy): ponha esse nome em `PAINEL_HOSTS` no `.env` **antes** — senão o painel responde 403 a quem o abre pelo nome;
+  - troque o `BROWSERLESS_TOKEN` se ainda for o padrão (`scraper`);
+  - atualize pelo `./deploy/atualizar.sh` (ele traz o `docker-compose.yml` da versão): a conexão do Google e a senha do e-mail passam para o volume `segredos-data` na primeira leitura;
+  - o RabbitMQ é recriado (mudou o `consumer_timeout`): as filas ficam no volume, e o que estava rodando volta para a fila e é refeito.
 - **Primeira vez com o script**: `git pull` para trazê-lo, depois `./deploy/atualizar.sh`.
 - **Reinício**: todos os serviços usam `restart: unless-stopped` e voltam sozinhos depois de um reboot.
 - **Logs**: `docker compose logs -f api worker-download`.
