@@ -21,9 +21,13 @@ import time
 from datetime import datetime
 from typing import Iterator, Optional
 
+from app import coletores_comum as comum
 from app import config, http_client
+from app.erros import ErroTransitorio, RespostaInvalida
 
 log = logging.getLogger(__name__)
+
+_PAUSA_PROGRESSO = 1  # segundos entre leituras do progresso da exportacao
 
 TCM_SIGLA = "TCM-PA"
 BASE = config.TCM_BASE.rstrip("/")
@@ -50,28 +54,33 @@ def _meu(siglas) -> bool:
 
 
 def folha_periods() -> list[dict]:
-    hoje = datetime.now()
-    return [
-        {"ano": a, "mes": m}
-        for a in range(2015, hoje.year + 1)
-        for m in range(1, 13)
-        # o filtro do portal oferece 2009+, mas so ha dados a partir de out/2015
-        if (2015, 10) <= (a, m) <= (hoje.year, hoje.month)
-    ]
+    # o filtro do portal oferece 2009+, mas so ha dados a partir de out/2015
+    return comum.meses((2015, 10))
 
 
 def _num(v: str):
     """'9,328.00' (meses recentes) ou '1.641,70' (anos antigos) -> float.
-    O separador decimal e o que aparece por ultimo."""
-    s = v.strip()
-    if s.rfind(",") > s.rfind("."):
-        s = s.replace(".", "").replace(",", ".")
-    else:
-        s = s.replace(",", "")
+    Com os dois separadores, o decimal e o que aparece por ultimo; com um so,
+    grupo exato de 3 digitos e milhar ('1.641' -> 1641, antes virava 1.641).
+    O que nao e numero fica como texto."""
+    n = comum.numero(v)
+    return n if n is not None else v.strip()
+
+
+def _decodifica(conteudo: bytes) -> str:
+    """CSV exportado: UTF-8 (com ou sem BOM) ou, se nao for UTF-8 valido,
+    Windows-1252/Latin-1 — antes errors='replace' trocava os acentos por '�'
+    em silencio."""
     try:
-        return float(s)
-    except ValueError:
-        return v.strip()
+        return conteudo.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    try:
+        texto = conteudo.decode("cp1252")
+    except UnicodeDecodeError:
+        texto = conteudo.decode("latin-1")
+    log.info("TCM-PA: CSV nao esta em UTF-8 — lido como Windows-1252/Latin-1")
+    return texto
 
 
 def _csv(client, ano: int, mes: int) -> str:
@@ -81,22 +90,38 @@ def _csv(client, ano: int, mes: int) -> str:
     })
 
 
+def _get(client, url: str, ctx: str, **kw):
+    return comum.requisicao(client, "GET", url, contexto=ctx, **kw)
+
+
+def _achar(padrao: str, texto: str, ctx: str, o_que: str) -> str:
+    """Grupo 1 da regex; ausente = a pagina nao e a esperada (RespostaInvalida),
+    nao um AttributeError sem explicacao."""
+    m = re.search(padrao, texto)
+    if not m:
+        raise RespostaInvalida(f"{ctx}: {o_que} nao encontrado na pagina")
+    return m.group(1)
+
+
 def exporta_csv(client, app: str, pagina_grade: str = "", params: Optional[dict] = None) -> str:
     """Exportacao CSV nativa de uma grade Scriptcase (app = pasta em /portalsc/)."""
     url_app = f"{BASE}/portalsc/{app}"
-    pagina = client.get(f"{url_app}/{pagina_grade}", params=params or {}).text
+    ctx = f"TCM-PA {app}"
+    pagina = _get(client, f"{url_app}/{pagina_grade}", ctx, params=params or {}).text
     if 'name="Fexport"' not in pagina:
-        raise RuntimeError(f"TCM-PA: grade {app} sem exportacao")
-    init = re.search(r'name="script_case_init" value="(\d+)"', pagina).group(1)
+        raise RespostaInvalida(f"TCM-PA: grade {app} sem exportacao")
+    init = _achar(r'name="script_case_init" value="(\d+)"', pagina, ctx, "script_case_init")
     fexp = pagina[pagina.find('name="Fexport"'):]
-    token = html.unescape(re.search(r'name="csrf_token" value="([^"]*)"', fexp).group(1))
+    token = html.unescape(_achar(r'name="csrf_token" value="([^"]*)"', fexp, ctx, "csrf_token"))
     return _baixa_export(client, app, init, token, rotulos=False)
 
 
 def _baixa_export(client, app: str, init: str, token: Optional[str] = None,
                   rotulos: bool = False, referer: Optional[str] = None) -> str:
-    """Passos 2-4 da exportacao: export_ctrl -> gera o arquivo -> progresso -> CSV."""
+    """Passos 2-4 da exportacao: export_ctrl -> gera o arquivo -> progresso -> CSV.
+    Status HTTP conferido em todos; resposta fora do esperado -> RespostaInvalida."""
     url_app = f"{BASE}/portalsc/{app}"
+    ctx = f"TCM-PA {app} (exportacao)"
     h = {"Referer": referer} if referer else {}
     dados = {
         "nmgp_opcao": "csv", "nm_delim_line": "1", "nm_delim_col": "1", "nm_delim_dados": "1",
@@ -105,19 +130,24 @@ def _baixa_export(client, app: str, init: str, token: Optional[str] = None,
     }
     if token is not None:
         dados["csrf_token"] = token
-    ctrl = client.post(f"{url_app}/{app}_export_ctrl.php", data=dados, headers=h).text
-    gera = html.unescape(re.search(r'["\'](index\.php\?nmgp_opcao=csv[^"\']+)', ctrl).group(1))
-    progresso = re.search(r"(/portalsc/_lib/tmp/sc_pb_\w+\.txt)", ctrl).group(1)
-    client.get(f"{url_app}/{gera}", headers=h)
+    ctrl = comum.requisicao(client, "POST", f"{url_app}/{app}_export_ctrl.php", data=dados, headers=h,
+                            contexto=ctx).text
+    gera = html.unescape(_achar(r'["\'](index\.php\?nmgp_opcao=csv[^"\']+)', ctrl, ctx, "link de geracao do CSV"))
+    progresso = _achar(r"(/portalsc/_lib/tmp/sc_pb_\w+\.txt)", ctrl, ctx, "arquivo de progresso")
+    _get(client, f"{url_app}/{gera}", ctx, headers=h)
     for _ in range(600):
-        p = client.get(f"{BASE}{progresso}", headers=h).json()
+        p = comum.json_de(_get(client, f"{BASE}{progresso}", ctx, headers=h), f"{ctx} progresso")
+        if not isinstance(p, dict):
+            raise RespostaInvalida(f"{ctx}: progresso fora do formato")
         if p.get("complete"):
             if not p.get("link"):
-                raise RuntimeError(f"TCM-PA: exportacao sem arquivo ({p.get('message')})")
-            r = client.get(f"{BASE}{p['link']}", headers=h)
-            r.raise_for_status()
-            return r.content.decode("utf-8", errors="replace")
-        time.sleep(1)
+                raise ErroTransitorio(f"TCM-PA: exportacao sem arquivo ({p.get('message')})")
+            r = _get(client, f"{BASE}{p['link']}", ctx, headers=h)
+            texto = _decodifica(r.content)
+            if re.match(r"\s*<(!doctype|html|\?xml|head|body)", texto[:200], re.IGNORECASE):
+                raise RespostaInvalida(f"{ctx}: o 'CSV' baixado e uma pagina HTML (erro do portal)")
+            return texto
+        time.sleep(_PAUSA_PROGRESSO)
     raise TimeoutError("TCM-PA: exportacao CSV nao terminou")
 
 
@@ -125,12 +155,17 @@ def pesquisa_csv(client, app: str, campos: dict) -> str:
     """Grades com tela de pesquisa (ex.: PORTAL_DESPESAS_WS_GRID): preenche o
     form F1 da pesquisa, carrega a grade por ajax (ajax_navigate/inicio) e
     exporta o CSV com cabecalho. O site exige o Referer da pagina de pesquisa;
-    sem ele a grade volta vazia."""
+    sem ele a grade volta vazia. Pagina de pesquisa sem o form F1 (erro com
+    HTTP 200) -> RespostaInvalida: antes seguia com o form vazio e exportava
+    uma grade vazia ('sem dados')."""
     url_app = f"{BASE}/portalsc/{app}"
-    init = re.search(r"script_case_init=(\d+)", client.get(f"{url_app}/").text).group(1)
+    ctx = f"TCM-PA {app}"
+    init = _achar(r"script_case_init=(\d+)", _get(client, f"{url_app}/", ctx).text, ctx, "script_case_init")
     ref = f"{url_app}/index.php?nmgp_opcao=pesq&script_case_init={init}"
-    pesq = client.get(ref).text
+    pesq = _get(client, ref, ctx).text
     i = pesq.find('<FORM name="F1"')
+    if i < 0:
+        raise RespostaInvalida(f"{ctx}: pagina de pesquisa sem o formulario F1")
     form = pesq[i:pesq.find("</FORM>", i)]
     dados = {}
     for tag in re.findall(r"<(?:INPUT|input|SELECT|select)[^>]*>", form):
@@ -140,19 +175,22 @@ def pesquisa_csv(client, app: str, campos: dict) -> str:
         valor = re.search(r"value=['\"]([^'\"]*)", tag)
         dados[nome.group(1)] = html.unescape(valor.group(1)) if valor else ""
     dados.update({k: str(v) for k, v in campos.items()})
-    client.post(f"{url_app}/", data=dados, headers={"Referer": ref})
-    client.post(f"{url_app}/index.php", headers={"Referer": ref, "X-Requested-With": "XMLHttpRequest"},
-                data={"nmgp_opcao": "ajax_navigate", "script_case_init": init,
-                      "opc": "inicio", "parm": "save_grid"})
+    comum.requisicao(client, "POST", f"{url_app}/", data=dados, headers={"Referer": ref}, contexto=ctx)
+    comum.requisicao(client, "POST", f"{url_app}/index.php", contexto=ctx,
+                     headers={"Referer": ref, "X-Requested-With": "XMLHttpRequest"},
+                     data={"nmgp_opcao": "ajax_navigate", "script_case_init": init,
+                           "opc": "inicio", "parm": "save_grid"})
     return _baixa_export(client, app, init, rotulos=True, referer=ref)
 
 
 def _registros(texto: str) -> Iterator[dict]:
-    """CSV com cabecalho -> dicts (nomes de coluna normalizados)."""
+    """CSV com cabecalho -> dicts (nomes de coluna normalizados). A exportacao
+    e pedida com rotulos: arquivo sem a linha de cabecalho (vazio) e erro do
+    portal -> RespostaInvalida, nao 'sem dados' (so o cabecalho = sem linhas)."""
     linhas = _linhas_csv(texto)
     cab = next(linhas, None)
-    if not cab:
-        return
+    if not cab or not any(c.strip() for c in cab):
+        raise RespostaInvalida("TCM-PA: CSV exportado sem a linha de cabecalho (arquivo vazio)")
     nomes = [_slug(c) for c in cab]
     for campos in linhas:
         if campos and any(x.strip() for x in campos):
@@ -160,10 +198,7 @@ def _registros(texto: str) -> Iterator[dict]:
 
 
 def _slug(s: str) -> str:
-    import unicodedata
-
-    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
-    return re.sub(r"[^a-z0-9]+", "_", s).strip("_") or "coluna"
+    return comum.slug(s, "coluna")
 
 
 def _linhas_csv(texto: str) -> Iterator[list[str]]:
@@ -177,17 +212,14 @@ def folha_iter(recorte: dict, siglas: Optional[list]) -> Iterator[dict]:
     if not _meu(siglas):
         return
     ano, mes = recorte["ano"], recorte["mes"]
-    ultimo = None
-    for tentativa in range(3):
-        try:
-            with http_client.new_client(timeout=300) as c:
-                texto = _csv(c, ano, mes)
-            break
-        except Exception as e:
-            ultimo = e
-            time.sleep(5 * (tentativa + 1))
-    else:
-        raise ultimo
+
+    def _baixa():
+        with http_client.new_client(timeout=300) as c:
+            return _csv(c, ano, mes)
+
+    # a exportacao inteira de novo (sessao nova) quando a falha e passageira;
+    # esgotou -> ErroTransitorio (antes subia o erro cru, as vezes nao retriavel)
+    texto = comum.tentar(_baixa, tentativas=3, espera=5, contexto=f"TCM-PA folha {ano}/{mes:02d}")
     n = 0
     for campos in _linhas_csv(texto):
         if not campos or not any(x.strip() for x in campos):
@@ -236,6 +268,8 @@ def empenhos_iter(recorte: dict, siglas: Optional[list]) -> Iterator[dict]:
             "link": (f"{BASE}/portalsc/CTRL_NOTA_DE_EMPENHO/CTRL_NOTA_DE_EMPENHO.php"
                      f"?var_nota_empenho={nota}") if m else None,
         }
+    if not n:  # todas as notas desde 2004 (~35 mil): exportacao vazia e erro, nao 'sem dados'
+        raise RespostaInvalida("TCM-PA empenhos: a exportacao veio sem nenhuma nota")
     log.info("TCM-PA empenhos: %d linhas", n)
 
 
@@ -255,17 +289,12 @@ def despesas_iter(recorte: dict, siglas: Optional[list]) -> Iterator[dict]:
     if not _meu(siglas):
         return
     ano = recorte["ano"]
-    ultimo = None
-    for tentativa in range(3):
-        try:
-            with http_client.new_client(timeout=600) as c:
-                texto = pesquisa_csv(c, "PORTAL_DESPESAS_WS_GRID", {"ano": ano})
-            break
-        except Exception as e:
-            ultimo = e
-            time.sleep(5 * (tentativa + 1))
-    else:
-        raise ultimo
+
+    def _baixa():
+        with http_client.new_client(timeout=600) as c:
+            return pesquisa_csv(c, "PORTAL_DESPESAS_WS_GRID", {"ano": ano})
+
+    texto = comum.tentar(_baixa, tentativas=3, espera=5, contexto=f"TCM-PA despesas {ano}")
     n = 0
     for r in _registros(texto):
         for k, v in list(r.items()):

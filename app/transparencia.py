@@ -16,12 +16,20 @@ recorte carregado ate o fetch: {"ano","mes"} | {"ano"} |
 Sigla (ou nome, conforme o dataset) e a chave estavel de filtro de orgao —
 ids mudam por competencia e por API."""
 
+import logging
 import re
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Iterator, Optional
 
+from celery.exceptions import SoftTimeLimitExceeded
+
 from app import alepa, datasets, despesas, dpepa, folha, mppa, sigplan, tcm, tjpa
+from app.coletores_comum import chave_mes
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -193,9 +201,11 @@ def build_recortes(spec: DatasetSpec, ini, fim) -> list[dict]:
             {"ano": p["ano"]} for p in periodos
             if ini[0] <= p["ano"] <= fim[0]
         ]
+    # mes 13 (13o salario, ex.: ALEPA) conta como dezembro: antes (2025, 13)
+    # ficava fora de jan..dez/2025 e o 13o nunca era coletado
     return [
         {"ano": p["ano"], "mes": p["mes"]} for p in periodos
-        if ini <= (p["ano"], p["mes"]) <= fim
+        if tuple(ini) <= chave_mes(p["ano"], p["mes"]) <= tuple(fim)
     ]
 
 
@@ -234,23 +244,28 @@ def _norm(txt: str) -> str:
 def nomes_oficiais() -> list[tuple[str, str]]:
     """[(nome oficial, sigla)] da lista de orgaos das despesas/empenhos — o
     campo 'orgao' vem como 'NOME OFICIAL-SIGLA' e e o unico que expoe o par
-    (nome oficial + sigla) igual ao dos outros datasets. Vazio se a API caiu."""
-    import httpx
-
-    from app import config
+    (nome oficial + sigla) igual ao dos outros datasets. Vazio se a API caiu
+    (ou respondeu fora do formato)."""
+    from app import coletores_comum as comum
+    from app import config, http_client
 
     for base in (
         f"{config.DESPESAS_API_BASE}/orgaos/atualizado",
         f"{config.EMPENHOS_API_BASE}/filtros/orgaos-empenho",
     ):
         try:
-            data = httpx.get(base, params={"ano": datetime.now().year}, timeout=20).json()
-            rows = data.get("data", data) if isinstance(data, dict) else data
-        except Exception:
+            with http_client.new_client(timeout=20) as c:
+                resp = comum.requisicao(c, "GET", base, params={"ano": datetime.now().year},
+                                        tentativas=1, contexto=base)
+                rows = comum.lista_json(comum.json_de(resp, base), "data", base)
+        except SoftTimeLimitExceeded:
+            raise
+        except Exception as exc:
+            log.info("Lista de orgaos indisponivel em %s: %s", base, exc)
             continue
         out = []
         for g in rows:
-            sigla = g.get("sigla")
+            sigla = g.get("sigla") if isinstance(g, dict) else None
             if not sigla:
                 continue
             nome = g.get("orgao") or ""
@@ -285,13 +300,31 @@ def _nome_seguro(txt: str) -> str:
     return re.sub(r"_+", "_", s).strip("_-")[:50] or "SEM_NOME"
 
 
+# API de orgaos fora do ar: o mapa vazio vale so por este tempo (cache
+# negativo). Sem ele, CADA orgao_slug() refazia 2 pedidos (ate 20 s cada) — o
+# plano de "todos os datasets" chama orgao_slug dezenas de vezes num so pedido.
+CANON_FALHA_TTL = 60
+_canon_falhou_em: Optional[float] = None
+_canon_lock = threading.Lock()
+
+
 def _sigla_canon() -> dict:
     """Mapa cacheado por processo de nome-oficial/sigla -> sigla canonica.
-    Mapa vazio (API fora do ar) NAO fica no cache: antes ele valia por 5 min
-    e os arquivos desse intervalo iam para pastas com o nome por extenso."""
+    Mapa vazio (API fora do ar) NAO fica no cache de 5 min: antes ele valia
+    por 5 min e os arquivos desse intervalo iam para pastas com o nome por
+    extenso. Fica so no cache negativo de CANON_FALHA_TTL s (nova tentativa
+    depois disso)."""
+    global _canon_falhou_em
+    with _canon_lock:
+        if _canon_falhou_em is not None and time.monotonic() - _canon_falhou_em < CANON_FALHA_TTL:
+            return {}
     mapa = folha._cached("canon:siglas", _build_sigla_canon)
-    if not mapa:
-        folha._descarta("canon:siglas")
+    with _canon_lock:
+        if not mapa:
+            folha._descarta("canon:siglas")
+            _canon_falhou_em = time.monotonic()
+        else:
+            _canon_falhou_em = None
     return mapa
 
 
@@ -342,11 +375,13 @@ def _apelidos() -> dict:
 _APELIDOS_CHAVE = None
 
 
-def orgao_slug(label: str) -> str:
+def orgao_slug(label: str, canon: Optional[dict] = None) -> str:
     """Nome de diretorio do orgao: sigla canonica quando conhecida
     (ex.: 'Secretaria de Estado de Saúde Pública' -> 'SESPA'); senao,
     nome seguro do proprio rotulo. Sempre passa por _nome_seguro — a sigla
-    da API tambem vem com espacos/pontos ('GAB. GOV - CASA CIV')."""
+    da API tambem vem com espacos/pontos ('GAB. GOV - CASA CIV').
+    canon: mapa de _sigla_canon() ja obtido (quem chama muitas vezes seguidas
+    pega o mapa uma vez so)."""
     global _APELIDOS_CHAVE
     if _APELIDOS_CHAVE is None:
         _APELIDOS_CHAVE = _apelidos()
@@ -354,7 +389,7 @@ def orgao_slug(label: str) -> str:
     alvo = _APELIDOS_CHAVE.get(chave)
     if alvo:
         chave = _chave(alvo)
-    sigla = _sigla_canon().get(chave) or alvo
+    sigla = (_sigla_canon() if canon is None else canon).get(chave) or alvo
     return _nome_seguro(sigla or str(label))
 
 
@@ -407,10 +442,10 @@ FUNDOS_UG = [
 ]
 
 
-def _fundos_por_slug() -> dict:
+def _fundos_por_slug(canon: Optional[dict] = None) -> dict:
     """slug do rotulo exibido -> rotulo real da UG."""
-    return {orgao_slug(f["sigla"]): f["ug"] for f in FUNDOS_UG}
-
+    canon = _sigla_canon() if canon is None else canon
+    return {orgao_slug(f["sigla"], canon): f["ug"] for f in FUNDOS_UG}
 
 
 def orgaos_proprios(slug: str) -> Optional[list[dict]]:
@@ -423,15 +458,16 @@ def orgaos_proprios(slug: str) -> Optional[list[dict]]:
 
 def orgaos_extras() -> list[dict]:
     """Uniao (sem repeticao) dos orgaos dos portais proprios, para o painel."""
+    canon = _sigla_canon()  # uma vez so por chamada
     vistos, out = set(), []
     for slug in DATASETS:
         for o in orgaos_proprios(slug) or []:
-            chave = orgao_slug(o["sigla"])
+            chave = orgao_slug(o["sigla"], canon)
             if chave not in vistos:
                 vistos.add(chave)
                 out.append({"sigla": o["sigla"], "orgao": o["orgao"]})
     for fu in FUNDOS_UG:
-        chave = orgao_slug(fu["sigla"])
+        chave = orgao_slug(fu["sigla"], canon)
         if chave not in vistos:
             vistos.add(chave)
             out.append({"sigla": fu["sigla"], "orgao": fu["orgao"]})
@@ -439,31 +475,44 @@ def orgaos_extras() -> list[dict]:
 
 
 def plano_todos(orgaos: Optional[list[str]]) -> list[tuple[str, Optional[list[str]]]]:
-    """(dataset, orgaos) de 'todos os datasets'. orgaos None = todos os orgaos."""
-    proprios = {s: {orgao_slug(o["sigla"]) for o in orgaos_proprios(s)}
-                for s in DATASETS if orgaos_proprios(s) is not None}
+    """(dataset, orgaos) de 'todos os datasets'. orgaos None = todos os orgaos.
+    O mapa de siglas e obtido UMA vez por chamada (antes, com a API de orgaos
+    fora do ar, cada um dos muitos orgao_slug refazia 2 pedidos de ate 20 s)."""
+    canon = _sigla_canon()
+    slugs: dict[str, str] = {}
+
+    def _slug(rotulo: str) -> str:
+        if rotulo not in slugs:
+            slugs[rotulo] = orgao_slug(rotulo, canon)
+        return slugs[rotulo]
+
+    proprios = {}
+    for s in DATASETS:
+        lista = orgaos_proprios(s)
+        if lista is not None:
+            proprios[s] = {_slug(o["sigla"]) for o in lista}
     todas_proprias = set().union(*proprios.values()) if proprios else set()
-    fundos = _fundos_por_slug()  # fundos/encargos: so existem nos datasets por UG
+    fundos = _fundos_por_slug(canon)  # fundos/encargos: so existem nos datasets por UG
     plano = []
     for slug, spec in DATASETS.items():
         if slug in proprios:
             if orgaos is None:
                 plano.append((slug, None))
             else:
-                sel = [o for o in orgaos if orgao_slug(o) in proprios[slug]]
+                sel = [o for o in orgaos if _slug(o) in proprios[slug]]
                 if sel:
                     plano.append((slug, sel))
         elif spec.incluir_em_todos:
             if orgaos is None:
                 plano.append((slug, None))
             else:
-                sel = [o for o in orgaos if orgao_slug(o) not in todas_proprias and orgao_slug(o) not in fundos]
+                sel = [o for o in orgaos if _slug(o) not in todas_proprias and _slug(o) not in fundos]
                 if sel:
                     plano.append((slug, sel))
     # fundos/encargos (UG): aditivo — nao tira nada dos datasets do Executivo
     sel_ug = (
         [f["ug"] for f in FUNDOS_UG] if orgaos is None
-        else [fundos[orgao_slug(o)] for o in orgaos if orgao_slug(o) in fundos]
+        else [fundos[_slug(o)] for o in orgaos if _slug(o) in fundos]
     )
     if sel_ug:
         plano += [(slug, sel_ug) for slug in DATASETS_UG]

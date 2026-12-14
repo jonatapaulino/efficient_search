@@ -19,11 +19,12 @@ import html
 import json
 import logging
 import re
-import time
 from datetime import datetime
 from typing import Iterator, Optional
 
+from app import coletores_comum as comum
 from app import config, http_client
+from app.erros import RespostaInvalida
 
 log = logging.getLogger(__name__)
 
@@ -72,20 +73,30 @@ def alepa_orgaos(ano=None, mes=None) -> list[dict]:
 
 
 def _get(client, dash: str, item: str, extra: Optional[dict] = None) -> dict:
-    """extra: 'parameters' / 'query' (JSON) no formato do cliente DevExpress."""
-    ultimo = None
+    """extra: 'parameters' / 'query' (JSON) no formato do cliente DevExpress.
+    5xx/429/rede: novas tentativas; resposta que nao e a grade -> RespostaInvalida."""
     params = {"dashboardId": dash, "itemId": item}
     for k, v in (extra or {}).items():
         params[k] = v if isinstance(v, str) else json.dumps(v)
-    for tentativa in range(4):
-        try:
-            r = client.get(f"{BASE}/api/dashboard/data", params=params, headers=_H)
-            r.raise_for_status()
-            return r.json()
-        except Exception as e:
-            ultimo = e
-            time.sleep(3 * (tentativa + 1))
-    raise ultimo
+    ctx = f"ALEPA painel {dash}/{item}"
+    r = comum.requisicao(client, "GET", f"{BASE}/api/dashboard/data", params=params, headers=_H,
+                         tentativas=4, espera=3, contexto=ctx)
+    j = comum.json_de(r, ctx)
+    _confere_grade(j, ctx)
+    return j
+
+
+def _confere_grade(j, ctx: str) -> None:
+    """A resposta tem o formato da grade DevExpress (ItemData.DataStorageDTO
+    com EncodeMaps/Slices e ViewModel.Columns)? Senao e pagina/JSON de erro."""
+    try:
+        st = j["ItemData"]["DataStorageDTO"]
+        ok = (isinstance(st["EncodeMaps"], dict) and isinstance(st["Slices"], list)
+              and isinstance(j["ViewModel"]["Columns"], list))
+    except (KeyError, TypeError):
+        ok = False
+    if not ok:
+        raise RespostaInvalida(f"{ctx}: resposta fora do formato da grade (sem ItemData/ViewModel)")
 
 
 def _valor(v):
@@ -97,7 +108,9 @@ def _valor(v):
 
 
 def linhas_grade(j: dict) -> Iterator[dict]:
-    """Decodifica a resposta de uma grade DevExpress em dicts (titulo -> valor)."""
+    """Decodifica a resposta de uma grade DevExpress em dicts (titulo -> valor).
+    Grade bem formada sem fatias = sem linhas (lista vazia da propria fonte)."""
+    _confere_grade(j, "ALEPA painel")
     st = j["ItemData"]["DataStorageDTO"]
     mapas = st["EncodeMaps"]
     colunas = j["ViewModel"]["Columns"]
@@ -200,24 +213,47 @@ _RE_CEL = re.compile(r"<td[^>]*>(.*?)</td>", re.S)
 
 
 def folha_periods() -> list[dict]:
-    hoje = datetime.now()
-    return [{"ano": a, "mes": m} for a in range(2023, hoje.year + 1)  # o SIGEP oferece 2023+
-            for m in range(1, 14) if (a, min(m, 12)) <= (hoje.year, hoje.month)]
+    # o SIGEP oferece 2023+; mes 13 = 13o salario (entra quando dezembro chega)
+    return comum.meses((2023, 1), com_13=True)
 
 
 def _texto(h: str) -> str:
-    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", h))).strip().strip('"').strip()
+    return comum.texto_html(h).strip('"').strip()
+
+
+_MAX_PAGINAS_LISTA = 2000  # ~3.400 servidores / 20 por pagina = ~170
+# marcas de pagina de erro do PHP/banco (nunca e "lista vazia")
+_RE_ERRO_PAGINA = re.compile(r"fatal error|parse error|warning:|mysqli?_|sql syntax|exception|erro ao|"
+                             r"nao foi possivel|service unavailable|bad gateway")
+
+
+def _lista_vazia_legitima(h: str) -> bool:
+    """1a pagina da lista sem nenhum servidor: so vale como 'sem dados' se nao
+    ha marca de erro e a pagina e a propria lista (aviso de 'nenhum registro',
+    ou o cabecalho Matricula/Lotacao, ou o formulario de busca) — pagina em
+    branco ou de erro com HTTP 200 nao."""
+    texto = comum.sem_acento(_texto(h)).lower()
+    if _RE_ERRO_PAGINA.search(texto):
+        return False
+    return (comum.aviso_sem_dados(texto) or ("matricula" in texto and "lotacao" in texto)
+            or bool(re.search(r"name=['\"]?b_nome", h, re.IGNORECASE)))
 
 
 def _lista(client, ano: int, mes: int) -> list[dict]:
-    """Todas as linhas (matricula, nome, cargo, lotacao, link do detalhe)."""
+    """Todas as linhas (matricula, nome, cargo, lotacao, link do detalhe).
+    Status HTTP conferido (5xx/429 com novas tentativas). Lista sem linhas so
+    vale se a 1a pagina e a propria lista sem servidores (ver
+    _lista_vazia_legitima); pagina seguinte vazia = erro (antes uma pagina de
+    erro sumia com os servidores dela). Os links de pagina sao lidos em TODAS
+    as paginas (a navegacao pode mostrar so uma janela de numeros), nao so na 1a."""
     url = f"{SIGEP}/transp/frame_servidores.php"
-    pagina = client.post(url, data={"anoref": f"{ano % 100:02d}", "mes": f"{mes:02d}", "b_nome": "%"}).text
-    base = _RE_PG.search(pagina)
-    paginas = sorted({int(x) for x in re.findall(r"&pg=(\d+)'", pagina)}) if base else []
+    ctx = f"ALEPA folha {ano}/{mes:02d}"
+    pagina = comum.requisicao(client, "POST", url, contexto=ctx,
+                              data={"anoref": f"{ano % 100:02d}", "mes": f"{mes:02d}", "b_nome": "%"}).text
     out = []
 
-    def _le(h):
+    def _le(h) -> int:
+        n = 0
         for tr in _RE_TR.findall(h):
             tds = _RE_TD.findall(tr)
             det = _RE_DET.search(tr)
@@ -225,12 +261,27 @@ def _lista(client, ano: int, mes: int) -> list[dict]:
                 out.append({"matricula": _texto(tds[0]), "nome": _texto(tds[1]),
                             "cargo": _texto(tds[2]), "lotacao": _texto(tds[3]),
                             "_det": html.unescape(det.group(1))})
+                n += 1
+        return n
 
-    _le(pagina)
-    for pg in paginas:
-        if pg == 0:
-            continue
-        _le(client.get(f"{SIGEP}{html.unescape(base.group(1))}{pg}").text)
+    if not _le(pagina):
+        if _lista_vazia_legitima(pagina):
+            log.info("%s: lista de servidores vazia", ctx)
+            return []
+        raise RespostaInvalida(f"{ctx}: lista de servidores sem nenhuma linha e sem cara de lista (pagina de erro?)")
+    base = _RE_PG.search(pagina)
+    prefixo = html.unescape(base.group(1)) if base else None
+    conhecidas = {int(x) for x in re.findall(r"&pg=(\d+)'", pagina)} if base else set()
+    lidas = {0}
+    while conhecidas - lidas:
+        if len(lidas) > _MAX_PAGINAS_LISTA:
+            raise RespostaInvalida(f"{ctx}: mais de {_MAX_PAGINAS_LISTA} paginas na lista de servidores")
+        pg = min(conhecidas - lidas)
+        lidas.add(pg)
+        h = comum.requisicao(client, "GET", f"{SIGEP}{prefixo}{pg}", contexto=f"{ctx} (pagina {pg})").text
+        if not _le(h):
+            raise RespostaInvalida(f"{ctx}: a pagina {pg} da lista de servidores veio vazia")
+        conhecidas |= {int(x) for x in re.findall(r"&pg=(\d+)'", h)}
     vistos, unicos = set(), []
     for r in out:  # a ultima pagina pode repetir a primeira
         if r["_det"] not in vistos:
@@ -240,38 +291,35 @@ def _lista(client, ano: int, mes: int) -> list[dict]:
 
 
 def _detalhe(client, link: str) -> dict:
-    """Cabecalho '<b>ROTULO: </b> valor <br>' + tabela de pares rotulo/valor."""
-    for tentativa in range(3):
-        try:
-            h = client.get(f"{SIGEP}/transp/{link}").text
-            break
-        except Exception:
-            if tentativa == 2:
-                raise
-            time.sleep(2 * (tentativa + 1))
+    """Cabecalho '<b>ROTULO: </b> valor <br>' + tabela de pares rotulo/valor.
+    Detalhe sem nenhum valor em R$ E sem o cabecalho do servidor (ou com marca
+    de erro) = pagina de erro com HTTP 200 -> RespostaInvalida: antes o servidor
+    ia para o CSV sem remuneracao. Ficha com cabecalho e sem valores (servidor
+    sem remuneracao no mes) entra como esta — nao derruba o mes inteiro."""
+    h = comum.requisicao(client, "GET", f"{SIGEP}/transp/{link}", contexto=f"ALEPA folha detalhe {link}").text
     campos = {}
     for rotulo, valor in _RE_CAB.findall(h):
         campos[_slug(rotulo)] = _texto(valor)
+    valores = 0
     for tr in _RE_TR.findall(h):
         celulas = [x for x in (_texto(c) for c in _RE_CEL.findall(tr)) if x]
         if len(celulas) == 2 and celulas[1].startswith("R$"):
             campos.setdefault(_slug(celulas[0]), _brl(celulas[1]))
+            valores += 1
+    if not valores:
+        if not campos or _RE_ERRO_PAGINA.search(comum.sem_acento(_texto(h)).lower()):
+            raise RespostaInvalida(f"ALEPA folha: detalhe sem nenhum valor em R$ ({link}): pagina de erro?")
+        log.warning("ALEPA folha: detalhe %s sem nenhum valor em R$ (so o cabecalho)", link)
     return campos
 
 
 def _brl(v: str):
-    s = v.replace("R$", "").strip().replace(".", "").replace(",", ".")
-    try:
-        return float(s)
-    except ValueError:
-        return v.strip()
+    n = comum.numero(v, decimal=",")
+    return n if n is not None else v.strip()
 
 
 def _slug(s: str) -> str:
-    import unicodedata
-
-    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
-    return re.sub(r"[^a-z0-9]+", "_", s).strip("_")
+    return comum.slug(s)
 
 
 def folha_iter(recorte: dict, siglas: Optional[list]) -> Iterator[dict]:
@@ -284,13 +332,18 @@ def folha_iter(recorte: dict, siglas: Optional[list]) -> Iterator[dict]:
         lista = _lista(c, ano, mes)
         with ThreadPoolExecutor(max_workers=max(1, config.ALEPA_SIGEP_CONCURRENCY)) as ex:
             detalhes = ex.map(lambda r: _detalhe(c, r["_det"]), lista)
-            for base, det in zip(lista, detalhes):
-                linha = {"ug_sigla": ALEPA_SIGLA, "ano": ano, "mes": mes,
-                         **{k: v for k, v in base.items() if k != "_det"}}
-                for k, v in det.items():
-                    if not linha.get(k):  # a lista as vezes vem sem cargo
-                        linha[k] = v
-                yield linha
+            try:
+                for base, det in zip(lista, detalhes):
+                    linha = {"ug_sigla": ALEPA_SIGLA, "ano": ano, "mes": mes,
+                             **{k: v for k, v in base.items() if k != "_det"}}
+                    for k, v in det.items():
+                        if not linha.get(k):  # a lista as vezes vem sem cargo
+                            linha[k] = v
+                    yield linha
+            finally:
+                # erro, cancelamento ou limite de tempo da tarefa: cancela os
+                # detalhes ainda na fila (senao o pool esperaria todos terminarem)
+                detalhes.close()
     log.info("ALEPA folha %d/%02d: %d servidores", ano, mes, len(lista))
 
 
@@ -300,20 +353,33 @@ _RE_TH = re.compile(r"<th[^>]*>(.*?)</th>", re.S)
 
 
 def _tabela_sigep(arquivo: str) -> Iterator[dict]:
+    """Status HTTP conferido. 1a pagina sem o cabecalho da tabela (pagina de
+    erro) -> RespostaInvalida, salvo o aviso de 'nenhum registro'; tabela so
+    com o cabecalho e sem outras paginas = vazia de fato. Pagina seguinte sem
+    linhas -> RespostaInvalida: antes uma pagina de erro dava 'novos=0' e
+    encerrava a tabela pela metade. Pagina que so repete linhas ja lidas = fim
+    (o SIGEP repete a ultima)."""
     url = f"{SIGEP}/transp/{arquivo}"
+    ctx = f"ALEPA {arquivo}"
     vistos = set()
     with http_client.new_client(timeout=120) as c:
         pg, ultima, cab = 0, 0, None
         while pg <= ultima:
-            h = c.get(url if pg == 0 else f"{url}?nb=&cb=&lt=&pg={pg}").text
+            h = comum.requisicao(c, "GET", url if pg == 0 else f"{url}?nb=&cb=&lt=&pg={pg}",
+                                 contexto=f"{ctx} (pagina {pg})").text
             ultima = max([ultima, *[int(x) for x in re.findall(r"&pg=(\d+)", h)]])
             if cab is None:
                 cab = [_slug(_texto(x)) for x in _RE_TH.findall(h)]
-            novos = 0
+                if not cab:
+                    if comum.aviso_sem_dados(_texto(h)):
+                        return
+                    raise RespostaInvalida(f"{ctx}: pagina sem o cabecalho da tabela (pagina de erro?)")
+            linhas = novos = 0
             for tr in _RE_TR.findall(h):
                 tds = [_texto(x) for x in _RE_TD.findall(tr)]
-                if not cab or len(tds) != len(cab):
+                if len(tds) != len(cab):
                     continue
+                linhas += 1
                 linha = dict(zip(cab, tds))
                 chave = tuple(tds)
                 if chave in vistos:
@@ -325,8 +391,12 @@ def _tabela_sigep(arquivo: str) -> Iterator[dict]:
                         d, m, a = v.split("/")
                         linha[k] = f"{a}-{m}-{d}"
                 yield {"ug_sigla": ALEPA_SIGLA, **linha}
+            if not linhas:
+                if pg == 0 and ultima == 0 and not _RE_ERRO_PAGINA.search(comum.sem_acento(_texto(h)).lower()):
+                    return  # cabecalho da tabela presente e nenhuma linha: tabela vazia
+                raise RespostaInvalida(f"{ctx}: a pagina {pg} veio sem linhas (pagina de erro?)")
             if not novos and pg > 0:
-                break
+                break  # so repetiu linhas ja lidas: fim da tabela
             pg += 1
 
 

@@ -19,12 +19,15 @@ mppa_despesas, mppa_receitas (ano)."""
 import json
 import logging
 import re
-import time
-import unicodedata
 from datetime import datetime
 from typing import Iterator, Optional
 
+from celery.exceptions import SoftTimeLimitExceeded
+from websocket import WebSocketException
+
+from app import coletores_comum as comum
 from app import config
+from app.erros import ErroTransitorio, RespostaInvalida
 
 log = logging.getLogger(__name__)
 
@@ -60,12 +63,26 @@ def anos_periods() -> list[dict]:
 
 
 def _slug(s: str) -> str:
-    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
-    return re.sub(r"[^a-z0-9]+", "_", s).strip("_")
+    return comum.slug(s)
 
 
 class _SemValor(RuntimeError):
     """O painel nao tem o valor pedido (ex.: um ano que nao existe no app): sem dados, nao e erro."""
+
+
+# falhas do motor/conexao que valem nova tentativa (e, esgotadas, sobem como
+# ErroTransitorio): WebSocketException cobre timeout e conexao fechada
+_ERROS_QLIK = (ErroTransitorio, WebSocketException, OSError, RuntimeError, ValueError,
+               KeyError, TypeError, IndexError)
+
+
+def _repeticoes(celula: dict) -> int:
+    """Valor da medida Count(...) de uma linha do hipercubo: quantos registros
+    iguais a linha representa (1 se a medida nao veio como inteiro >= 1)."""
+    n = celula.get("qNum") if isinstance(celula, dict) else None
+    if isinstance(n, (int, float)) and not isinstance(n, bool) and n == n and n >= 1 and float(n).is_integer():
+        return int(n)
+    return 1
 
 
 class _Qlik:
@@ -77,7 +94,12 @@ class _Qlik:
         self.ws = create_connection(f"{WSS}/app/{app}", timeout=180, origin=ORIGEM,
                                     header=["User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64)"])
         self._id = 0
-        self.doc = self.rpc("OpenDoc", -1, [app])["qReturn"]["qHandle"]
+        self._qtr = None
+        try:
+            self.doc = self.rpc("OpenDoc", -1, [app])["qReturn"]["qHandle"]
+        except BaseException:
+            self.fecha()  # nao deixa a conexao aberta (o chamador nao recebe o objeto)
+            raise
 
     def rpc(self, metodo: str, handle: int, params=None):
         self._id += 1
@@ -87,16 +109,39 @@ class _Qlik:
             m = json.loads(self.ws.recv())
             if m.get("id") == self._id:
                 if "error" in m:
-                    raise RuntimeError(f"Qlik {metodo}: {m['error']}")
+                    raise ErroTransitorio(f"Qlik {metodo}: {m['error']}")
                 return m["result"]
 
-    def campos(self, tabela: str) -> list[str]:
-        r = self.rpc("GetTablesAndKeys", self.doc,
-                     [{"qcx": 1000, "qcy": 1000}, {"qcx": 0, "qcy": 0}, 30, True, False])
-        for t in r["qtr"]:
+    def _tabela(self, tabela: str) -> dict:
+        if self._qtr is None:
+            r = self.rpc("GetTablesAndKeys", self.doc,
+                         [{"qcx": 1000, "qcy": 1000}, {"qcx": 0, "qcy": 0}, 30, True, False])
+            self._qtr = r["qtr"]
+        for t in self._qtr:
             if t["qName"] == tabela:
-                return [f["qName"] for f in t["qFields"]]
-        raise KeyError(f"MPPA: tabela {tabela} nao existe no app")
+                return t
+        raise RespostaInvalida(f"MPPA: tabela {tabela} nao existe no app")
+
+    def campos(self, tabela: str) -> list[str]:
+        return [f["qName"] for f in self._tabela(tabela)["qFields"]]
+
+    def contador(self, tabela: str, campos: list[str]) -> Optional[str]:
+        """Campo da propria tabela (nao e chave com outra tabela e nunca e nulo)
+        para contar quantos registros cada linha do hipercubo representa. None
+        se nao houver um campo seguro."""
+        info = {f.get("qName"): f for f in self._tabela(tabela)["qFields"]}
+        for c in campos:
+            f = info.get(c) or {}
+            linhas = f.get("qnRows")
+            sem_nulo = f.get("qHasNull") is False or (isinstance(linhas, int) and f.get("qnNonNulls") == linhas)
+            if f.get("qKeyType") == "NOT_KEY" and sem_nulo:
+                return c
+        return None
+
+    def linhas_da_tabela(self, tabela: str) -> Optional[int]:
+        """Total de registros da tabela no app (todos os periodos)."""
+        n = self._tabela(tabela).get("qNoOfRows")
+        return n if isinstance(n, int) and not isinstance(n, bool) else None
 
     def seleciona(self, campo: str, texto: str, numero=None):
         f = self.rpc("GetField", self.doc, [campo])["qReturn"]["qHandle"]
@@ -106,22 +151,38 @@ class _Qlik:
         if not self.rpc("SelectValues", f, [[v], False, False])["qReturn"]:
             raise _SemValor(f"Qlik: nao selecionou {campo}={texto}")
 
-    def hipercubo(self, campos: list[str]) -> Iterator[list]:
-        cubo = {"qInfo": {"qType": "coleta"}, "qHyperCubeDef": {
+    def hipercubo(self, campos: list[str], contador: Optional[str] = None) -> Iterator[list]:
+        """Linhas (celulas dos `campos`) do hipercubo de sessao. Um hipercubo so
+        de dimensoes devolve as COMBINACOES DISTINTAS de valores: dois registros
+        100% iguais (ex.: duas parcelas iguais pagas ao mesmo favorecido no
+        mesmo dia) viravam uma linha so. Com `contador`, a medida
+        Count([contador]) diz quantos registros cada combinacao tem e a linha
+        sai esse numero de vezes."""
+        definicao = {
             "qDimensions": [{"qDef": {"qFieldDefs": [c]}, "qNullSuppression": False} for c in campos],
-            "qInitialDataFetch": [], "qSuppressMissing": False, "qSuppressZero": False}}
+            "qInitialDataFetch": [], "qSuppressMissing": False, "qSuppressZero": False}
+        if contador:
+            definicao["qMeasures"] = [{"qDef": {"qDef": "Count([%s])" % contador.replace("]", "]]")}}]
+        cubo = {"qInfo": {"qType": "coleta"}, "qHyperCubeDef": definicao}
         h = self.rpc("CreateSessionObject", self.doc, [cubo])["qReturn"]["qHandle"]
         total = self.rpc("GetLayout", h)["qLayout"]["qHyperCube"]["qSize"]["qcy"]
-        altura = max(1, CELULAS // len(campos))
+        largura = len(campos) + (1 if contador else 0)
+        altura = max(1, CELULAS // largura)
         for topo in range(0, total, altura):
             pag = self.rpc("GetHyperCubeData", h, ["/qHyperCubeDef", [
-                {"qTop": topo, "qLeft": 0, "qWidth": len(campos), "qHeight": altura}]])
+                {"qTop": topo, "qLeft": 0, "qWidth": largura, "qHeight": altura}]])
             for linha in pag["qDataPages"][0]["qMatrix"]:
-                yield linha
+                if not contador:
+                    yield linha
+                    continue
+                for _ in range(_repeticoes(linha[len(campos)] if len(linha) > len(campos) else {})):
+                    yield linha[:len(campos)]
 
     def fecha(self):
         try:
             self.ws.close()
+        except SoftTimeLimitExceeded:
+            raise
         except Exception:
             pass
 
@@ -163,7 +224,11 @@ def _tabela(app: str, tabela: str, ano: int, mes: Optional[int] = None, prefixo:
     """Linhas da tabela no ano (e mes) escolhidos. O calendario do app exige
     sempre um valor em 'Ano' (e, no Contracheque, em 'Mes'): seleciona-se o
     periodo e monta-se um hipercubo com todos os campos da tabela (exceto as
-    chaves 'Ano Mes ...'), lido em paginas. Linhas 100% iguais viram uma so."""
+    chaves 'Ano Mes ...'), lido em paginas. Registros 100% iguais saem todos
+    (contados pela medida Count de um campo seguro da tabela — ver
+    _Qlik.hipercubo); sem campo seguro, saem uma vez so (aviso no log).
+    Falha do motor/conexao (inclusive timeout e conexao fechada do WebSocket)
+    sobe como ErroTransitorio."""
     for tentativa in range(3):
         q = None
         enviadas = 0
@@ -173,10 +238,19 @@ def _tabela(app: str, tabela: str, ano: int, mes: Optional[int] = None, prefixo:
             if mes:
                 q.seleciona("Mês", MESES[mes - 1], mes)
             campos = [c for c in q.campos(tabela) if not c.startswith("Ano Mês")]
+            contador = q.contador(tabela, campos)
+            limite = q.linhas_da_tabela(tabela)
+            if contador is None:
+                log.warning("MPPA %s: sem campo seguro para contar repeticoes — linhas 100%% iguais "
+                            "saem uma vez so", tabela)
             nomes = [_slug(c.split(".", 1)[1] if prefixo and c.startswith(prefixo + ".") else c)
                      for c in campos]
-            for valores in q.hipercubo(campos):
+            for valores in q.hipercubo(campos, contador):
                 enviadas += 1
+                if limite is not None and enviadas > limite:
+                    raise RespostaInvalida(
+                        f"MPPA {tabela} {ano}/{mes or '-'}: mais linhas ({enviadas}) que a tabela inteira "
+                        f"({limite}): contagem de repeticoes inconsistente")
                 linha = {k: (_texto(v) if _TEXTO.search(k) else _valor(v)) for k, v in zip(nomes, valores)}
                 yield {**(extra or {}), **_datas(linha)}
             log.info("MPPA %s %s/%s: %d linhas", tabela, ano, mes or "-", enviadas)
@@ -185,12 +259,18 @@ def _tabela(app: str, tabela: str, ano: int, mes: Optional[int] = None, prefixo:
             # o painel nao tem esse ano/mes (ex.: 2019 nao existe no app): vira SEM_DADOS, sem insistir
             log.info("MPPA %s %s/%s: %s — sem dados no painel", tabela, ano, mes or "-", e)
             return
-        except (OSError, RuntimeError) as e:
-            # so tenta de novo se nada saiu ainda (senao duplicaria linhas)
+        except SoftTimeLimitExceeded:
+            raise
+        except _ERROS_QLIK as e:
+            # so tenta de novo se nada saiu ainda (senao duplicaria linhas); a
+            # tarefa refaz a unidade inteira quando o erro sobe
             if tentativa == 2 or enviadas:
-                raise
+                if isinstance(e, ErroTransitorio):
+                    raise
+                raise ErroTransitorio(
+                    f"MPPA {tabela} {ano}/{mes or '-'}: {type(e).__name__}: {e}"[:300]) from e
             log.warning("MPPA %s: %s; tentando de novo", tabela, e)
-            time.sleep(5 * (tentativa + 1))
+            comum.pausa(5 * (tentativa + 1))
         finally:
             if q:
                 q.fecha()
@@ -198,9 +278,7 @@ def _tabela(app: str, tabela: str, ano: int, mes: Optional[int] = None, prefixo:
 
 # ------------------------------------------------------------------ datasets
 def folha_periods() -> list[dict]:
-    hoje = datetime.now()
-    return [{"ano": a, "mes": m} for a in range(2015, hoje.year + 1) for m in range(1, 13)
-            if (a, m) <= (hoje.year, hoje.month)]
+    return comum.meses((2015, 1))
 
 
 def folha_iter(recorte: dict, siglas: Optional[list]) -> Iterator[dict]:

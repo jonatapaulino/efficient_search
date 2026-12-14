@@ -1980,13 +1980,14 @@ def discover_dataset(self, payload: dict):
     def _labels(recorte: dict) -> list[str]:
         """Traduz a selecao pro rotulo do dataset (sigla vs nome oficial)."""
         try:
+            canon = transparencia._sigla_canon()  # uma vez, nao por orgao
             mapa = {
-                transparencia.orgao_slug(g["sigla"]): g["sigla"]
+                transparencia.orgao_slug(g["sigla"], canon): g["sigla"]
                 for g in spec.list_orgaos(
                     recorte.get("ano", ini[0]), recorte.get("mes") or 0
                 )
             }
-            return [mapa.get(transparencia.orgao_slug(s), s) for s in sel]
+            return [mapa.get(transparencia.orgao_slug(s, canon), s) for s in sel]
         except SoftTimeLimitExceeded:
             raise
         except Exception:

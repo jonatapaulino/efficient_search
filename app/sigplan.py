@@ -12,15 +12,14 @@ integracao e as linhas levam a coluna 'regiao' (a soma cobre o estado).
 Periodo: por ano, desde 2018. O relatorio por PPA so tem PPA 2016-2019 e
 2020-2023 no portal (snapshot com os dois)."""
 
-import html
 import logging
 import re
-import time
-import unicodedata
 from datetime import datetime
 from typing import Iterator, Optional
 
+from app import coletores_comum as comum
 from app import config, http_client
+from app.erros import RespostaInvalida
 
 log = logging.getLogger(__name__)
 
@@ -76,12 +75,11 @@ def _meu(siglas) -> bool:
 
 
 def _slug(s: str) -> str:
-    s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode().lower()
-    return re.sub(r"[^a-z0-9]+", "_", s).strip("_")
+    return comum.slug(s)
 
 
 def _texto(h: str) -> str:
-    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", h))).strip()
+    return comum.texto_html(h)
 
 
 _RE_NUM = re.compile(r"^(?:R\$\s*)?-?[\d.]+,\d{2}$")
@@ -133,15 +131,27 @@ def _cabecalho(thead: str) -> list[Optional[str]]:
     return nomes
 
 
-def _tabela(pagina: str) -> Iterator[dict]:
+def _tabela(pagina: str, contexto: str = "SIGPLAN") -> Iterator[dict]:
+    """Linhas da tabela do relatorio. Sem a tabela (sem <thead>): so vale como
+    'sem dados' se a pagina traz o aviso do proprio portal; senao e pagina de
+    erro -> RespostaInvalida (antes a regiao sumia do CSV em silencio e o
+    arquivo das outras 11 regioes saia como SUCCESS)."""
     pagina = re.sub(r"(?s)<!--.*?-->", "", pagina)
     i = pagina.find("<thead")
     j = pagina.find("</thead>", i)
     if i < 0 or j < 0:
-        return
+        if comum.aviso_sem_dados(_texto(pagina)):
+            return
+        raise RespostaInvalida(f"{contexto}: resposta sem a tabela do relatorio e sem aviso de 'sem dados'")
     nomes = _cabecalho(pagina[i:j])
+    if not any(nomes):
+        raise RespostaInvalida(f"{contexto}: cabecalho da tabela sem colunas")
     k = pagina.find("<tbody", j)
-    fim = pagina.find("</tbody>", k)
+    if k >= 0:
+        fim = pagina.find("</tbody>", k)
+    else:  # sem <tbody>: as linhas vem logo depois do cabecalho
+        k = j
+        fim = pagina.find("</table>", j)
     for m in _RE_TR.finditer(pagina, k, fim if fim > 0 else len(pagina)):
         cels = [_texto(c[2]) for c in _RE_CEL.findall(m.group(1))]
         if len(cels) != len(nomes):
@@ -152,16 +162,9 @@ def _tabela(pagina: str) -> Iterator[dict]:
 
 
 def _consulta(client, dados: dict) -> str:
-    erro = None
-    for tentativa in range(3):
-        try:
-            r = client.post(URL, data=dados, headers={"Referer": REFERER})
-            r.raise_for_status()
-            return r.text
-        except Exception as e:
-            erro = e
-            time.sleep(5 * (tentativa + 1))
-    raise erro
+    """POST do relatorio: 5xx/429/rede com novas tentativas; 4xx sobe na hora."""
+    return comum.requisicao(client, "POST", URL, data=dados, headers={"Referer": REFERER},
+                            tentativas=3, espera=5, contexto=f"SIGPLAN {dados.get('fRelatorio')}").text
 
 
 def _iter(slug: str):
@@ -176,7 +179,7 @@ def _iter(slug: str):
                 ano = str(recorte["ano"])
                 pagina = _consulta(c, {"fRelatorio": codigo, "fAno[]": [ano], "fAnoUnico": ano,
                                        "fFunId[]": ["5555"], "fAbrangencia": "3"})
-                for linha in _tabela(pagina):
+                for linha in _tabela(pagina, f"SIGPLAN {slug} {ano}"):
                     n += 1
                     yield {"ano_consulta": int(ano), **linha}
             else:
@@ -187,7 +190,8 @@ def _iter(slug: str):
                         pagina = _consulta(c, {"fRelatorio": codigo, "fAbrangencia": "1",
                                                "fAbrangenciaReg": "1", "fRegiaoUnico": reg,
                                                "fFunId[]": ["5555"], **extra})
-                        for linha in _tabela(pagina):
+                        rotulo = PPAS[extra["fPpa"]] if "fPpa" in extra else recorte["ano"]
+                        for linha in _tabela(pagina, f"SIGPLAN {slug} {rotulo} regiao {nome}"):
                             n += 1
                             ctx = ({"ppa": PPAS[extra["fPpa"]]} if "fPpa" in extra
                                    else {"ano_consulta": int(recorte["ano"])})

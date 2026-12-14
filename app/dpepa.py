@@ -12,11 +12,12 @@ dpepa_licitacoes, dpepa_convenios, dpepa_contratos (snapshot), dpepa_receitas (a
 
 import json
 import logging
-import time
 from datetime import datetime
 from typing import Iterator, Optional
 
+from app import coletores_comum as comum
 from app import config, http_client
+from app.erros import RespostaInvalida
 
 log = logging.getLogger(__name__)
 
@@ -40,17 +41,15 @@ def _meu(siglas) -> bool:
 
 
 def _req(client, metodo: str, caminho: str, **kw):
-    """GET/POST com novas tentativas (a API oscila)."""
-    ultimo = None
-    for tentativa in range(4):
-        try:
-            resp = client.request(metodo, f"{BASE}{caminho}", headers=_H, **kw)
-            resp.raise_for_status()
-            return resp.json()
-        except Exception as e:
-            ultimo = e
-            time.sleep(2 * (tentativa + 1))
-    raise ultimo
+    """GET/POST com novas tentativas para 5xx/429/rede (a API oscila); outro
+    4xx sobe na hora. HTTP 204 -> None (a API diz que nao ha nada). Corpo que
+    nao e JSON -> RespostaInvalida."""
+    ctx = f"DPE-PA {caminho}"
+    resp = comum.requisicao(client, metodo, f"{BASE}{caminho}", headers=_H, tentativas=4, espera=2,
+                            contexto=ctx, **kw)
+    if resp.status_code == 204:
+        return None
+    return comum.json_de(resp, ctx)
 
 
 def _plano(row: dict) -> dict:
@@ -61,32 +60,67 @@ def _plano(row: dict) -> dict:
     }
 
 
+def _inteiro(v) -> Optional[int]:
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
 def _paginado(client, metodo, caminho, params=None, corpo=None, chave=None) -> Iterator[dict]:
     """Percorre as paginas (page/size) ate `last`. `chave`: onde esta a pagina
-    no JSON (None = raiz; 'notasEmpenho' nas despesas)."""
-    page = 0
+    no JSON (None = raiz; 'notasEmpenho' nas despesas).
+
+    Cada resposta tem de ser uma pagina do Spring (lista 'content' + 'last' ou
+    'totalPages'); fora disso -> RespostaInvalida. Antes um JSON de erro virava
+    'zero linhas' e uma pagina sem 'last' encerrava a coleta. Pagina vazia que
+    nao e a ultima, ou fim com menos registros que 'totalElements', tambem e
+    RespostaInvalida (resposta truncada). Sem nada so vale com HTTP 204,
+    'content' vazio na pagina 0 ou a chave da pagina nula na pagina 0."""
+    ctx = f"DPE-PA {caminho}"
+    page, recebidas = 0, 0
     while True:
+        if page >= comum.MAX_PAGINAS:
+            raise RespostaInvalida(f"{ctx}: paginacao passou de {comum.MAX_PAGINAS} paginas sem terminar")
         kw = {"params": {**(params or {}), "page": page, "size": PAGINA}}
         if corpo is not None:
             kw["json"] = corpo
         j = _req(client, metodo, caminho, **kw)
-        pag = j.get(chave) if chave else j
-        itens = (pag or {}).get("content") or []
+        if j is None:  # HTTP 204
+            if page == 0:
+                return
+            raise RespostaInvalida(f"{ctx}: pagina {page} sem conteudo (HTTP 204) no meio da paginacao")
+        if chave:
+            if not isinstance(j, dict) or chave not in j:
+                raise RespostaInvalida(f"{ctx}: resposta sem '{chave}' ({comum._resumo_corpo(j)})")
+            pag = j[chave]
+            if pag is None and page == 0:
+                log.info("%s: '%s' nulo — sem registros no periodo", ctx, chave)
+                return
+        else:
+            pag = j
+        if not isinstance(pag, dict) or not isinstance(pag.get("content"), list):
+            raise RespostaInvalida(f"{ctx}: pagina {page} fora do formato (sem a lista 'content')")
+        itens = pag["content"]
+        total = _inteiro(pag.get("totalElements"))
+        last = pag.get("last")
+        if not isinstance(last, bool):
+            paginas = _inteiro(pag.get("totalPages"))
+            if paginas is None:
+                raise RespostaInvalida(f"{ctx}: pagina {page} sem 'last' nem 'totalPages'")
+            last = page + 1 >= paginas
+        if not itens and not last:
+            raise RespostaInvalida(f"{ctx}: a pagina {page} veio vazia sem ser a ultima")
         yield from itens
-        if not itens or (pag or {}).get("last", True):
+        recebidas += len(itens)
+        if last:
+            if total is not None and recebidas < total:
+                raise RespostaInvalida(
+                    f"{ctx}: paginacao terminou com {recebidas} de {total} registros (resposta truncada)")
             return
         page += 1
 
 
 # ---------------------------------------------------------------- folha
 def _meses(ano_ini: int) -> list[dict]:
-    hoje = datetime.now()
-    return [
-        {"ano": a, "mes": m}
-        for a in range(ano_ini, hoje.year + 1)
-        for m in range(1, 13)
-        if (a, m) <= (hoje.year, hoje.month)
-    ]
+    return comum.meses((ano_ini, 1))
 
 
 def folha_periods() -> list[dict]:
@@ -111,7 +145,7 @@ def folha_iter(recorte: dict, siglas: Optional[list]) -> Iterator[dict]:
                            corpo={"mes": mes_api(recorte["mes"]), "ano": recorte["ano"]}):
             # trava: a propria linha diz de que mes e — nunca gravar um mes sob o nome de outro
             if str(r.get("mes") or "").upper()[:3] != esperado or str(r.get("ano")) != str(recorte["ano"]):
-                raise RuntimeError(
+                raise RespostaInvalida(
                     f"Folha DPE-PA: pedi {esperado}/{recorte['ano']} e a API devolveu {r.get('mes')}/{r.get('ano')}")
             yield _plano({k: v for k, v in r.items() if k not in
                           ("createdBy", "createdDate", "lastModifiedBy", "lastModifiedDate", "ativo")})

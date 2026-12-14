@@ -13,14 +13,16 @@ paralelo (TJPA_CONCURRENCY, padrao 3) para o mes caber em ~20 min."""
 
 import logging
 import re
-import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Iterator, Optional
 
+import httpx
 from bs4 import BeautifulSoup
 
+from app import coletores_comum as comum
 from app import config, http_client
+from app.erros import ErroTransitorio, RespostaInvalida
 
 log = logging.getLogger(__name__)
 
@@ -33,14 +35,7 @@ _INDISPONIVEL = "não está disponível"
 def tjpa_periods() -> list[dict]:
     """Meses de 2012-09 ate hoje. O TJPA nao lista os meses publicados — mes
     sem dados vira SEM_DADOS depois de uma unica consulta."""
-    hoje = datetime.now()
-    out = []
-    for ano in range(2012, hoje.year + 1):
-        for mes in range(1, 13):
-            if (ano, mes) < (2012, 9) or (ano, mes) > (hoje.year, hoje.month):
-                continue
-            out.append({"ano": ano, "mes": mes})
-    return out
+    return comum.meses((2012, 9))
 
 
 def tjpa_orgaos(ano, mes) -> list[dict]:
@@ -48,29 +43,19 @@ def tjpa_orgaos(ano, mes) -> list[dict]:
 
 
 def _pagina(client, ano: int, mes: int, tipo: str, pag: int) -> str:
-    """HTML de uma pagina (com novas tentativas — o servidor deles oscila)."""
-    ultimo = None
-    for tentativa in range(4):
-        try:
-            resp = client.get(
-                TJPA_URL,
-                params={"nome": "", "mes": mes, "ano": ano, "tipoFolha": tipo, "pI": "", "pag": pag},
-            )
-            resp.raise_for_status()
-            return resp.content.decode("iso-8859-1")
-        except Exception as e:  # rede/5xx: tenta de novo
-            ultimo = e
-            time.sleep(2 * (tentativa + 1))
-    raise ultimo
+    """HTML de uma pagina (5xx/429/rede com novas tentativas — o servidor deles
+    oscila; 4xx sobe na hora)."""
+    resp = comum.requisicao(
+        client, "GET", TJPA_URL, tentativas=4, espera=2,
+        params={"nome": "", "mes": mes, "ano": ano, "tipoFolha": tipo, "pI": "", "pag": pag},
+        contexto=f"TJPA folha {ano}-{mes:02d} tipo {tipo} pagina {pag}",
+    )
+    return resp.content.decode("iso-8859-1")
 
 
 def _numero(txt: str) -> Optional[float]:
     """'19.380,10' -> 19380.1"""
-    txt = (txt or "").strip().replace(".", "").replace(",", ".")
-    try:
-        return float(txt)
-    except ValueError:
-        return None
+    return comum.numero(txt, decimal=",")
 
 
 def _linhas(html: str) -> list[dict]:
@@ -105,7 +90,13 @@ def tjpa_folha_iter(recorte: dict, siglas: Optional[list]) -> Iterator[dict]:
                 continue
             primeira = _linhas(html1)
             if not primeira:
-                continue
+                # sem servidores: so vale com a tabela vazia ou o aviso do proprio
+                # site; outra pagina (erro com HTTP 200) nao e "sem dados"
+                if "tabelaDados" in html1 or comum.aviso_sem_dados(BeautifulSoup(html1, "html.parser").get_text(" ")):
+                    continue
+                raise RespostaInvalida(
+                    f"TJPA folha {ano}-{mes:02d} ({nome_tipo}): pagina 1 sem a tabela de servidores "
+                    "e sem o aviso de 'nao disponivel'")
             paginas = max([int(p) for p in re.findall(r"pag=(\d+)", html1)] or [1])
             if maximo:
                 paginas = min(paginas, maximo)
@@ -117,10 +108,16 @@ def tjpa_folha_iter(recorte: dict, siglas: Optional[list]) -> Iterator[dict]:
                     resto = list(ex.map(rodar, range(2, paginas + 1)))
                 # O link da pagina 1 as vezes cita UMA pagina a mais que a ultima real
                 # (dez/2023: diz 593, a 593 vem vazia e a 592 e a ultima). Vazia so no
-                # FIM e normal; vazia no MEIO e falha de rede/servidor (tentar de novo).
+                # FIM e normal — no maximo UMA; vazia no MEIO (ou varias no fim) e
+                # falha de rede/servidor (tentar de novo).
                 ultima = max((i for i, linhas in enumerate(resto) if linhas), default=-1)
                 if any(not linhas for linhas in resto[: ultima + 1]):
-                    raise RuntimeError("TJPA: pagina de folha veio vazia no meio (tentar de novo)")
+                    raise ErroTransitorio("TJPA: pagina de folha veio vazia no meio (tentar de novo)")
+                vazias_no_fim = len(resto) - (ultima + 1)
+                if vazias_no_fim > 1:
+                    raise RespostaInvalida(
+                        f"TJPA: {vazias_no_fim} paginas de folha vazias no fim (esperado no maximo 1; "
+                        f"a pagina 1 citou {paginas} paginas); tentar de novo")
                 for linhas in resto[: ultima + 1]:
                     registros.extend(linhas)
             for r in registros:
@@ -135,18 +132,18 @@ def tjpa_folha_iter(recorte: dict, siglas: Optional[list]) -> Iterator[dict]:
 TJPA_API = f"{config.TJPA_PORTAL_BASE}/PortalExterno/api/licitacoes"
 
 
-def _get_lic(client, caminho: str):
-    ultimo = None
-    for tentativa in range(4):
-        try:
-            resp = client.get(f"{TJPA_API}/{caminho}")
-            resp.raise_for_status()
-            corpo = resp.json()
-            return corpo.get("result", corpo) if isinstance(corpo, dict) else corpo
-        except Exception as e:
-            ultimo = e
-            time.sleep(2 * (tentativa + 1))
-    raise ultimo
+def _get_lic(client, caminho: str) -> list:
+    """Lista da API de licitacoes ({'result': [...]} ou lista plana). 5xx/429/rede
+    com novas tentativas; JSON sem a lista -> RespostaInvalida (antes um objeto
+    de erro era percorrido como se fosse a lista). 'result' nulo/204 = vazio."""
+    ctx = f"TJPA licitacoes/{caminho}"
+    resp = comum.requisicao(client, "GET", f"{TJPA_API}/{caminho}", tentativas=4, espera=2, contexto=ctx)
+    if resp.status_code == 204:
+        return []
+    corpo = comum.json_de(resp, ctx)
+    if isinstance(corpo, dict) and "result" in corpo and corpo["result"] is None:
+        return []
+    return comum.lista_json(corpo, "result", ctx)
 
 
 def tjpa_lic_periods() -> list[dict]:
@@ -155,17 +152,20 @@ def tjpa_lic_periods() -> list[dict]:
     return [{"ano": int(a), "mes": None} for a in sorted(anos)]
 
 
+def _ano_abertura(item: dict) -> Optional[int]:
+    """Ano da data de abertura ('dd/mm/aaaa' ou ISO); vazio -> None."""
+    ym = comum.ano_mes(item.get("dataAbertura"), "TJPA licitacao dataAbertura")
+    return ym[0] if ym else None
+
+
 def tjpa_lic_iter(recorte: dict, siglas: Optional[list]) -> Iterator[dict]:
     if siglas and TJPA_SIGLA not in {str(s).upper() for s in siglas}:
         return
     ano = recorte["ano"]
     with http_client.new_client(timeout=90) as client:
-        itens = [("Encerrada", i) for i in (_get_lic(client, f"fechadas/{ano}") or [])]
+        itens = [("Encerrada", i) for i in _get_lic(client, f"fechadas/{ano}")]
         # abertas podem ser de qualquer ano: entram no ano da data de abertura
-        itens += [
-            ("Aberta", i) for i in (_get_lic(client, "abertas") or [])
-            if str(i.get("dataAbertura") or "")[6:10] == str(ano)
-        ]
+        itens += [("Aberta", i) for i in _get_lic(client, "abertas") if _ano_abertura(i) == ano]
     vistos = set()
     for situacao, it in itens:
         if it.get("id") in vistos:
@@ -218,9 +218,7 @@ _MESES_EN = {m: i for i, m in enumerate(
 
 
 def tjpa_emp_periods() -> list[dict]:
-    hoje = datetime.now()
-    return [{"ano": a, "mes": m} for a in range(2020, hoje.year + 1) for m in range(1, 13)
-            if (a, m) <= (hoje.year, hoje.month)]
+    return comum.meses((2020, 1))
 
 
 def tjpa_emp_orgaos(ano=None, mes=None) -> list[dict]:
@@ -228,10 +226,10 @@ def tjpa_emp_orgaos(ano=None, mes=None) -> list[dict]:
 
 
 def _token_publico(client) -> str:
-    h = client.get(TJPA_EMP_PAGINA).text
+    h = comum.requisicao(client, "GET", TJPA_EMP_PAGINA, contexto="TJPA pagina de empenhos").text
     m = re.search(r'user-token="([^"]+)"', h)
     if not m:
-        raise RuntimeError("TJPA: token publico nao encontrado na pagina de consulta")
+        raise RespostaInvalida("TJPA: token publico nao encontrado na pagina de consulta")
     return m.group(1)
 
 
@@ -252,24 +250,34 @@ def tjpa_emp_iter(recorte: dict, siglas: Optional[list]) -> Iterator[dict]:
     corpo = {"operationName": "buscaEmpenhoCredor", "query": _Q_EMPENHOS, "variables": {"criterio": {
         "dataEmpenhoInicio": f"{ano}-{mes:02d}-01", "dataEmpenhoFim": f"{ano}-{mes:02d}-{ultimo:02d}",
         "administracao": adm}}}
-    erro = None
-    for tentativa in range(3):
-        try:
-            with http_client.new_client(timeout=300) as c:
-                h = {"Authorization": f"Bearer {_token_publico(c)}", "Content-Type": "application/json",
-                     "Referer": f"{config.TJPA_PORTAL_BASE}/"}
-                r = c.post(TJPA_EMP_API, json=corpo, headers=h)
-                r.raise_for_status()
-                j = r.json()
-            if j.get("errors"):
-                raise RuntimeError(f"TJPA empenhos: {j['errors']}")
-            break
-        except Exception as e:
-            erro = e
-            time.sleep(5 * (tentativa + 1))
-    else:
-        raise erro
-    linhas = ((j.get("data") or {}).get("buscaEmpenhoCredor") or {}).get("result") or []
+    ctx = f"TJPA empenhos {ano}/{mes:02d}"
+
+    def _consulta():
+        with http_client.new_client(timeout=300) as c:
+            h = {"Authorization": f"Bearer {_token_publico(c)}", "Content-Type": "application/json",
+                 "Referer": f"{config.TJPA_PORTAL_BASE}/"}
+            try:
+                r = comum.requisicao(c, "POST", TJPA_EMP_API, json=corpo, headers=h, tentativas=1, contexto=ctx)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code in (401, 403):  # token publico trocado: pega outro
+                    raise ErroTransitorio(f"{ctx}: token recusado (HTTP {exc.response.status_code})") from exc
+                raise
+            j = comum.json_de(r, ctx)
+        if not isinstance(j, dict):
+            raise RespostaInvalida(f"{ctx}: resposta GraphQL fora do formato")
+        if j.get("errors"):
+            raise RespostaInvalida(f"TJPA empenhos: {j['errors']}"[:500])
+        dados = j.get("data")
+        busca = dados.get("buscaEmpenhoCredor") if isinstance(dados, dict) else None
+        if not isinstance(busca, dict):
+            raise RespostaInvalida(f"{ctx}: resposta sem data.buscaEmpenhoCredor")
+        res = busca.get("result")
+        if res is not None and not isinstance(res, list):
+            raise RespostaInvalida(f"{ctx}: 'result' nao e lista")
+        return res or []
+
+    # token + consulta juntos: um token vencido no meio vem de novo na proxima tentativa
+    linhas = comum.tentar(_consulta, tentativas=3, espera=5, contexto=ctx)
     for e in linhas:
         adm_e = e.pop("administracao", None) or {}
         cred = e.pop("credor", None) or {}

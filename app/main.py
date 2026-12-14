@@ -47,7 +47,7 @@ def seed_fontes_virtuais() -> None:
         s.execute(
             pg_insert(Secretaria)
             .values(
-                sigla="IOEPA", url_base="http://www.ioepa.com.br/pages/",
+                sigla="IOEPA", url_base="https://www.ioepa.com.br/pages/",
                 tipo="api", is_ativa=True,
             )
             .on_conflict_do_nothing(index_elements=["sigla"])
