@@ -63,6 +63,12 @@ celery.conf.update(
     worker_prefetch_multiplier=1,
     task_ignore_result=True,
     broker_connection_retry_on_startup=True,
+    # abaixo do consumer_timeout (4 h) do RabbitMQ — ver config.TAREFA_LIMITE_*
+    task_soft_time_limit=config.TAREFA_LIMITE_BRANDO_S,
+    task_time_limit=config.TAREFA_LIMITE_S,
+    # o broker confirma cada publicacao: mensagem que nao entrou na fila vira erro
+    # (e a unidade e fechada) em vez de sumir em silencio
+    broker_transport_options={"confirm_publish": True},
 )
 
 

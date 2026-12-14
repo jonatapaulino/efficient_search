@@ -5,9 +5,14 @@ from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import update
 
-from app import tasks
+from app import config, tasks
 from app.database import SessionLocal, init_db
 from app.models import Documento, DownloadStatus, JobPending, JobStatus, ScrapingJob, Secretaria
+
+# o reconciliador so age antes do teto (ORPHAN_MAX_HOURS) com as filas
+# comprovadamente vazias — aqui, sem RabbitMQ, a consulta e simulada
+FILAS = {config.Q_DISCOVERY: 0, config.Q_DOWNLOAD: 0, config.Q_DEAD: 0}
+tasks.broker.queue_depths = lambda: dict(FILAS)
 
 ok = lambda cond, msg: print(("OK   " if cond else "FALHA"), msg) or cond
 falhas = 0
@@ -61,8 +66,14 @@ def status_job():
         return s.get(ScrapingJob, job_id).status
 
 
+for desc, filas in (("fila de download com 5 mensagens", {**FILAS, config.Q_DOWNLOAD: 5}),
+                    ("filas desconhecidas (broker fora)", {**FILAS, config.Q_DISCOVERY: -1, config.Q_DOWNLOAD: -1})):
+    tasks.broker.queue_depths = lambda f=filas: dict(f)
+    tasks.reconcile_stalled()
+    check(pend() == 2, f"{desc}: doc de 48 h pode estar so esperando a vez -> nao e morto (pending={pend()})")
+tasks.broker.queue_depths = lambda: dict(FILAS)
 r = tasks.reconcile_stalled()
-check(pend() == 1, f"reconciliador fecha o doc orfao antigo (pending={pend()}, {r})")
+check(pend() == 1, f"filas vazias: reconciliador fecha o doc orfao antigo (pending={pend()}, {r})")
 tasks.reconcile_stalled()
 check(pend() == 1, "reconciliador de novo: nao desconta duas vezes")
 check(status_job() == JobStatus.RUNNING, "doc recente (B) nao foi morto pelo reconciliador")

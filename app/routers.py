@@ -15,13 +15,14 @@ from fastapi_pagination import Page
 from fastapi_pagination.ext.sqlalchemy import paginate
 from pydantic import BaseModel
 from sqlalchemy import delete, func, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
 
 from app import auto_dados, coleta, config, notificacoes, storage, transparencia
 from app.database import SessionLocal
 from app.models import (
     ColetaFila, CrawledPage, Documento, DownloadStatus, JobPending, JobStatus, ScrapingJob, Secretaria,
+    UnidadeFeita,
 )
 from app.schemas import (
     DocumentoOut,
@@ -140,7 +141,30 @@ def cancel_job(job_id: uuid.UUID, s: Session = Depends(get_session)):
     """Cancela um job em andamento. O que ja foi baixado fica; as tarefas que
     ainda estao na fila viram no-op. Documentos PENDING sao removidos para que
     uma nova execucao os redescubra (a dedup e por URL)."""
-    job = s.get(ScrapingJob, job_id)
+    for tentativa in range(3):
+        try:
+            return _cancela_job(s, job_id)
+        except OperationalError:  # impasse com uma tarefa (o banco desfaz um dos lados)
+            s.rollback()
+            if tentativa == 2:
+                raise
+            time.sleep(0.2 * (tentativa + 1))
+
+
+def _cancela_job(s: Session, job_id: uuid.UUID):
+    # Trava na MESMA ordem das tarefas (documentos -> contador -> job): a tarefa
+    # que esta gravando documentos termina antes (e eles sao limpos aqui) ou ve o
+    # job cancelado e nao grava nada. Antes, documentos gravados logo depois do
+    # cancelamento ficavam PENDING para sempre.
+    s.execute(
+        select(Documento.id)
+        .where(Documento.job_id == job_id, Documento.status_download == DownloadStatus.PENDING)
+        .with_for_update()
+    ).all()
+    s.execute(select(JobPending.job_id).where(JobPending.job_id == job_id).with_for_update()).first()
+    job = s.execute(
+        select(ScrapingJob).where(ScrapingJob.id == job_id).execution_options(populate_existing=True)
+    ).scalar_one_or_none()
     if job is None:
         raise HTTPException(404, "Job nao encontrado")
     if job.status != JobStatus.RUNNING:
@@ -148,22 +172,30 @@ def cancel_job(job_id: uuid.UUID, s: Session = Depends(get_session)):
     job.status = JobStatus.CANCELLED
     job.completed_at = datetime.now(timezone.utc)
     # Pendentes que JA tinham arquivo (re-coleta forcada) voltam a SUCCESS —
-    # antes eram apagados e o historico do arquivo ja baixado se perdia.
-    restaurados = s.execute(
-        update(Documento)
-        .where(
-            Documento.job_id == job_id,
-            Documento.status_download == DownloadStatus.PENDING,
-            Documento.minio_path.is_not(None),
-        )
-        .values(status_download=DownloadStatus.SUCCESS)
-    ).rowcount
+    # antes eram apagados e o historico do arquivo ja baixado se perdia. Os que
+    # estavam sendo refeitos por uma falha (tem o motivo gravado) voltam a FAILED,
+    # para a falha continuar visivel e ser refeita depois.
+    restaurados = 0
+    for tinha_falha, volta_a in ((False, DownloadStatus.SUCCESS), (True, DownloadStatus.FAILED)):
+        restaurados += s.execute(
+            update(Documento)
+            .where(
+                Documento.job_id == job_id,
+                Documento.status_download == DownloadStatus.PENDING,
+                Documento.minio_path.is_not(None),
+                Documento.erro.is_not(None) if tinha_falha else Documento.erro.is_(None),
+            )
+            .values(status_download=volta_a)
+        ).rowcount
     # os nunca baixados saem, para uma nova execucao redescobri-los (dedup por URL)
     removidos = s.execute(
         delete(Documento).where(
             Documento.job_id == job_id, Documento.status_download == DownloadStatus.PENDING
         )
     ).rowcount
+    # paginas reservadas por este job (muitas nem foram lidas: as tarefas viraram
+    # no-op) ficam livres — senao uma nova execucao as pularia por horas
+    s.execute(delete(CrawledPage).where(CrawledPage.job_id == job_id))
     s.commit()
     if restaurados:
         log.info("Cancelamento do job %s: %d documentos ja baixados mantidos", job_id, restaurados)
@@ -579,6 +611,7 @@ def delete_secretaria(sec_id: uuid.UUID, s: Session = Depends(get_session)):
     job_ids = select(ScrapingJob.id).where(ScrapingJob.secretaria_id == sec_id)
     n_docs = s.execute(delete(Documento).where(Documento.secretaria_id == sec_id)).rowcount
     s.execute(delete(JobPending).where(JobPending.job_id.in_(job_ids)))
+    s.execute(delete(UnidadeFeita).where(UnidadeFeita.job_id.in_(job_ids)))
     s.execute(delete(CrawledPage).where(CrawledPage.job_id.in_(job_ids)))
     s.execute(delete(ScrapingJob).where(ScrapingJob.secretaria_id == sec_id))
     s.delete(sec)
@@ -1280,6 +1313,15 @@ def progresso_tarefas(s: Session = Depends(get_session)):
                     # tarefa antiga cujos anos foram reassumidos por uma rodada mais nova
                     t["percentual"] = 100 if job.status == JobStatus.COMPLETED else None
                     t["texto"] = "concluída (os anos dela foram refeitos em uma rodada mais nova)"
+        if job.tipo != "drive" and job.status == JobStatus.FAILED:
+            # o motivo gravado pela tarefa (site fora do ar, tempo esgotado, parou
+            # sem terminar...) — antes a falha aparecia como "concluida, nada novo"
+            try:
+                erro = json.loads(job.progresso_json or "{}").get("erro")
+            except (ValueError, AttributeError):
+                erro = None
+            if erro:
+                t["texto"] = f"falhou: {erro}"
         tarefas.append(t)
 
     em_curso = [t for t in tarefas if t["situacao"] == "RUNNING"]

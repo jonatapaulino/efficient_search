@@ -110,6 +110,10 @@ class Documento(Base):
     erro: Mapped[str | None] = mapped_column(Text, nullable=True)
     # quando entrou num e-mail de aviso (None = ainda nao avisado)
     notificado_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # "batimento" da tarefa que esta trabalhando no documento (inicio e, nas
+    # coletas longas, a cada poucos minutos): o reconciliador nao trata como
+    # perdido um documento que esta sendo processado
+    atividade_em: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     secretaria: Mapped[Secretaria] = relationship(back_populates="documentos")
     job: Mapped[ScrapingJob] = relationship(back_populates="documentos")
@@ -151,6 +155,42 @@ class JobPending(Base):
         Uuid, ForeignKey("scraping_job.id"), primary_key=True
     )
     pending: Mapped[int] = mapped_column(Integer, default=0)
+    # ultima atividade do job (unidade criada/concluida, andamento do envio ao
+    # Drive): o reconciliador so chama de zumbi o job parado de verdade
+    atividade_em: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, server_default=func.now()
+    )
+
+
+class UnidadeFeita(Base):
+    """Unidades de trabalho (tarefas sem documento: pagina do portal, enumeracao
+    de um dataset, coleta) ja descontadas do contador do job. Torna o desconto
+    idempotente: a mesma mensagem reentregue (worker reiniciado, retry, fila de
+    erros) nao desconta duas vezes. `filhos` guarda as tarefas filhas ate serem
+    publicadas — se o worker cai entre gravar e publicar, a reentrega publica."""
+
+    __tablename__ = "unidade_feita"
+
+    job_id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True)
+    unidade: Mapped[str] = mapped_column(String(64), primary_key=True)
+    filhos: Mapped[str | None] = mapped_column(Text, nullable=True)
+    criada_em: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
+
+
+class TarefaReentrega(Base):
+    """Quantas vezes a mesma mensagem voltou para a fila porque o processo morreu
+    no meio (falta de memoria, worker derrubado). Passou do limite = mensagem
+    venenosa: vai para a fila de erros em vez de derrubar o worker para sempre."""
+
+    __tablename__ = "tarefa_reentrega"
+
+    task_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    entregas: Mapped[int] = mapped_column(Integer, default=1)
+    atualizada_em: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), index=True
+    )
 
 
 class CrawledPage(Base):
@@ -161,7 +201,7 @@ class CrawledPage(Base):
 
     url_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
     url: Mapped[str] = mapped_column(Text)
-    job_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    job_id: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True, index=True)
     crawled_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), index=True
     )
