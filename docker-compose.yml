@@ -69,6 +69,8 @@ services:
     env_file: .env
     volumes:
       - ${DOWNLOADS_DIR:-./downloads}:/downloads
+      # autorizacao do Drive e senha do e-mail: FORA da pasta de arquivos
+      - segredos-data:/segredos
     ports:
       - "${PAINEL_BIND:-127.0.0.1}:8000:8000"
     depends_on:
@@ -102,6 +104,7 @@ services:
     volumes:
       - ${DOWNLOADS_DIR:-./downloads}:/downloads
       - ./secrets:/secrets:ro
+      - segredos-data:/segredos  # envio ao Drive (rclone)
     deploy:
       replicas: 1
     depends_on:
@@ -119,6 +122,7 @@ services:
     env_file: .env
     volumes:
       - ${DOWNLOADS_DIR:-./downloads}:/downloads
+      - segredos-data:/segredos  # aviso por e-mail (senha do SMTP)
     depends_on:
       rabbitmq:
         condition: service_healthy
@@ -150,3 +154,4 @@ services:
 volumes:
   rabbitmq-data:
   postgres-data:
+  segredos-data:

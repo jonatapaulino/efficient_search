@@ -64,6 +64,38 @@ def _cabecalhos(cfg: ColetaConfig) -> dict:
     return out
 
 
+# Os cabecalhos costumam levar chave de API/senha: o painel recebe so o nome,
+# com o valor trocado por MASCARA. Ao salvar/testar, uma linha que volta com a
+# MASCARA recebe de novo o valor guardado (mesmo nome).
+MASCARA = "********"
+
+
+def oculta_cabecalhos(texto: str) -> str:
+    linhas = []
+    for linha in (texto or "").splitlines():
+        nome, sep, valor = linha.partition(":")
+        linhas.append(f"{nome.strip()}: {MASCARA}" if sep and nome.strip() and valor.strip() else linha)
+    return "\n".join(linhas)
+
+
+def restaura_cabecalhos(novo: str, guardado: str) -> str:
+    antigos = {}
+    for linha in (guardado or "").splitlines():
+        nome, sep, valor = linha.partition(":")
+        if sep and nome.strip():
+            antigos[nome.strip().lower()] = valor.strip()
+    linhas = []
+    for linha in (novo or "").splitlines():
+        nome, sep, valor = linha.partition(":")
+        if sep and valor.strip() == MASCARA:
+            antigo = antigos.get(nome.strip().lower())
+            if antigo is None:
+                continue  # sem valor guardado: nao manda '********' para o site
+            linha = f"{nome.strip()}: {antigo}"
+        linhas.append(linha)
+    return "\n".join(linhas)
+
+
 # ---------- extracao ----------
 
 

@@ -531,7 +531,8 @@ $("col-testar").addEventListener("click", async () => {
   $("col-testar").disabled = true;
   $("col-preview").innerHTML = "buscando a primeira página…";
   try {
-    const r = await api("/coletas/testar", {
+    // editando: os cabecalhos chegam mascarados; a API usa os valores guardados da fonte
+    const r = await api("/coletas/testar" + (colEditandoId ? `?fonte=${encodeURIComponent(colEditandoId)}` : ""), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(colConfig()),

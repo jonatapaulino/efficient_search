@@ -306,7 +306,7 @@
         <label>Servidor: <input id="aviso-host" type="text" placeholder="smtp.gmail.com"></label>
         <label>Porta: <input id="aviso-porta" type="number" value="587" style="width:80px"></label>
         <label>Usuário: <input id="aviso-user" type="text" autocomplete="off"></label>
-        <label>Senha: <input id="aviso-senha" type="password" autocomplete="new-password" placeholder="(deixe vazio para manter a atual)"></label>
+        <label>Senha: <input id="aviso-senha" type="password" autocomplete="new-password" placeholder="(vazio = manter a atual; ao trocar o servidor, digite de novo)"></label>
         <label>Remetente (opcional): <input id="aviso-rem" type="text" placeholder="igual ao usuário"></label>
         <p class="hint">Gmail: use uma <b>senha de app</b> (Conta Google → Segurança → Senhas de app), não a senha normal.</p>
       </details>
@@ -372,6 +372,7 @@
       <details>
         <summary>avançado — cabeçalhos (ex.: token de acesso)</summary>
         <textarea id="col-cab" rows="2" placeholder="Authorization: Bearer xxxxx" maxlength="2000"></textarea>
+        <p class="hint">Valores já guardados aparecem como ******** — deixe assim para manter.</p>
       </details>
       <div class="start-actions">
         <button type="button" id="col-testar">🔍 Testar</button>

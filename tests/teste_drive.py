@@ -2,8 +2,10 @@
 import json
 import os
 import stat
+import sys
 import tempfile
 import uuid
+from pathlib import Path
 
 from app import config, routers, storage, tasks
 from app.database import SessionLocal, init_db
@@ -45,12 +47,30 @@ for t, tot in ((0, 0), (3, 10), (10, 10)):
         "totalBytes": 10000, "errors": 0}}), file=sys.stderr)
 """)
 os.chmod(falso, os.stat(falso).st_mode | stat.S_IEXEC)
+if os.name == "nt":  # Windows nao executa o script direto: um .cmd chama o Python
+    script, falso = falso, os.path.join(pasta, "rclone.cmd")
+    with open(falso, "w") as f:
+        f.write(f'@"{sys.executable}" "{script}" %*\n')
 config.RCLONE_BIN = falso
 os.environ["RCLONE_ARGS_OUT"] = os.path.join(pasta, "args.json")
 tasks.enviar_drive.apply_async = lambda args: None  # a task roda abaixo, de forma direta
 
 storage.salvar_bytes(b"%PDF-1 x", "SESPA/folha/2025-01/a.csv")
 storage.salvar_bytes(b"segredo", ".drive/teste.txt")  # oculto: nao pode ir pro Drive
+
+# ---------- segredos fora da pasta de arquivos ----------
+raiz = storage.raiz().resolve()
+cfg_rclone = Path(config.RCLONE_CONFIG).resolve()
+check(raiz != cfg_rclone.parent and raiz not in cfg_rclone.parents,
+      f"autorizacao do Drive fica fora da pasta de arquivos ({cfg_rclone})")
+# versao antiga: autorizacao em <arquivos>/.drive/rclone.conf -> migra na primeira leitura
+antigo = Path(config.RCLONE_CONFIG_ANTIGO)
+antigo.parent.mkdir(parents=True, exist_ok=True)
+antigo.write_text('[gdrive]\ntype = drive\ntoken = {"refresh_token":"velho"}\n', encoding="utf-8")
+check(tasks.drive_conectado() and not antigo.exists() and "velho" in cfg_rclone.read_text(encoding="utf-8"),
+      "autorizacao antiga migrada para a pasta de segredos (e apagada da pasta de arquivos)")
+routers.drive_desconectar()
+check(not tasks.drive_conectado() and not cfg_rclone.exists(), "desconectar apaga a autorizacao migrada")
 
 # ---------- sem conta conectada: recusa ----------
 with SessionLocal() as s:
@@ -69,7 +89,8 @@ check(ok, "codigo invalido e recusado")
 token = 'Paste the following into your remote machine --->\n{"access_token":"a","token_type":"Bearer","refresh_token":"r","expiry":"2030-01-01T00:00:00Z"}\n<---End paste'
 routers.drive_conectar(routers.DriveToken(token=token))
 modo = oct(os.stat(config.RCLONE_CONFIG).st_mode & 0o777)
-check(tasks.drive_conectado() and modo == "0o600", f"conectado: config gravada com permissao restrita ({modo})")
+check(tasks.drive_conectado() and (modo == "0o600" or os.name != "posix"),
+      f"conectado: config gravada com permissao restrita ({modo})")
 estado = routers.drive_estado(SessionLocal())
 check(estado["conectado"] and "SESPA" in estado["pastas"] and ".drive" not in estado["pastas"],
       f"estado: conectado, pastas oferecidas {estado['pastas']} (sem as ocultas)")
@@ -110,12 +131,24 @@ with SessionLocal() as s:
 check(job.status == JobStatus.FAILED and "conecte a conta de novo" in prog["erro"],
       f"autorizacao expirada vira falha com explicacao: {prog['erro']}")
 del os.environ["RCLONE_FALHAR"]
+for ruim in ("../etc", ".drive", "SESPA/../.drive", "_manutencao", "./.notificacoes"):
+    with SessionLocal() as s:
+        try:
+            routers.drive_enviar(routers.DriveEnvio(link=ID, subpasta=ruim), s); ok = False
+        except routers.HTTPException as e:
+            ok = e.status_code == 400
+    check(ok, f"subpasta oculta/de sistema/fora da pasta e recusada pelo painel: {ruim!r}")
+
+# a task tambem recusa (a mensagem pode chegar por requeue ou de fora do painel)
+os.remove(os.environ["RCLONE_ARGS_OUT"])
 with SessionLocal() as s:
-    try:
-        routers.drive_enviar(routers.DriveEnvio(link=ID, subpasta="../etc"), s); ok = False
-    except routers.HTTPException as e:
-        ok = e.status_code == 400
-check(ok, "subpasta fora da pasta de arquivos e recusada")
+    job = tasks.start_envio_drive(s, ID, "")
+tasks.enviar_drive.run({"job_id": str(job.id), "pasta_id": ID, "subpasta": ".drive"})
+with SessionLocal() as s:
+    job = s.get(ScrapingJob, job.id)
+    prog = json.loads(job.progresso_json)
+check(job.status == JobStatus.FAILED and not os.path.exists(os.environ["RCLONE_ARGS_OUT"]),
+      f"task com subpasta oculta falha sem chamar o rclone: {prog.get('erro')}")
 
 routers.drive_desconectar()
 check(not tasks.drive_conectado(), "desconectar apaga a autorizacao")
