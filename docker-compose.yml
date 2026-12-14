@@ -56,8 +56,14 @@ services:
     ports:
       - "127.0.0.1:3000:3000"
     shm_size: 1gb
+    # o Chrome roda paginas de terceiros: sem nenhuma permissao especial do
+    # sistema, e sem como ganhar alguma depois
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     # rede propria: o Chrome abre paginas de terceiros e nao pode alcancar
-    # rabbitmq, postgres e flower (so a API e os workers que o chamam entram aqui)
+    # rabbitmq, postgres e flower (so a API e os workers que o chamam entram
+    # aqui, e a API recusa o que chega dele — app/seguranca.py)
     networks:
       - navegador
 

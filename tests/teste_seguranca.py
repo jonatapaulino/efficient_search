@@ -1,5 +1,6 @@
 """Painel sem login: pedidos forjados por OUTROS sites (CSRF / DNS rebinding) sao
 recusados, e segredos (cabecalhos das fontes) nao saem na API."""
+import asyncio
 import json
 
 from fastapi.testclient import TestClient
@@ -60,6 +61,79 @@ check(recusa("GET", host="qualquer.nome") is None, "PAINEL_HOSTS=* desliga a che
 check(recusa("POST", host="qualquer.nome", origin="http://evil.example") is not None,
       "... mas nao a de Origin")
 config.PAINEL_HOSTS[:] = []
+
+# ---------- pedidos vindos do conteiner do Chrome ----------
+check(seguranca._ip_normal("::ffff:172.21.0.6") == "172.21.0.6", "IPv4 dentro de IPv6: mesmo endereco")
+check(seguranca._ip_normal("testclient") is None and seguranca._ip_normal(None) is None,
+      "cliente sem IP (teste, soquete local): ignorado")
+
+CHROME, API_NA_REDE, PORTA_DO_DOCKER = "172.21.0.6", "172.21.0.5", "172.21.0.1"
+consultas = []
+
+
+def com_nomes(tabela):
+    """Troca a consulta de nomes por uma tabela fixa (sem DNS de verdade)."""
+    async def falso(nome):
+        consultas.append(nome)
+        if nome not in tabela:
+            raise OSError("nome nao existe")
+        return list(tabela[nome])
+    seguranca._resolve = falso
+    seguranca._navegador.update(ate=0.0, ips=frozenset())
+
+
+def pedido(cliente, metodo="GET", origin=None):
+    """Passa um pedido pelo middleware. Devolve (status, chegou_na_aplicacao)."""
+    chegou, enviados = [], []
+
+    async def aplicacao(scope, receive, send):
+        chegou.append(scope["path"])
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(mensagem):
+        enviados.append(mensagem)
+
+    cab = [(b"host", f"{API_NA_REDE}:8000".encode())]
+    if origin:
+        cab.append((b"origin", origin.encode()))
+    scope = {"type": "http", "method": metodo, "path": "/api/v1/secretarias", "headers": cab,
+             "client": (cliente, 40000) if cliente else None}
+    asyncio.run(seguranca.ProtecaoDeOrigem(aplicacao)(scope, receive, send))
+    return enviados[0]["status"], bool(chegou)
+
+
+com_nomes({"browserless": [CHROME]})
+check(pedido(PORTA_DO_DOCKER) == (200, True), "pedido de quem usa o painel (pela porta publicada): passa")
+check(consultas == ["browserless"], f"o endereco do Chrome sai do BROWSERLESS_URL ({consultas})")
+check(pedido(CHROME) == (403, False), "GET vindo do conteiner do Chrome: recusado, nem chega na aplicacao")
+check(pedido(CHROME, "POST") == (403, False), "POST sem Origin vindo do Chrome (nao e pagina, e o processo): recusado")
+check(pedido(f"::ffff:{CHROME}") == (403, False), "o mesmo endereco em IPv6: recusado")
+check(pedido(None) == (200, True) and pedido("127.0.0.1") == (200, True),
+      "sem endereco de cliente / o proprio conteiner (healthcheck): passa")
+check(len(consultas) == 1, f"dentro do prazo nao consulta o nome de novo ({len(consultas)} consulta(s))")
+
+# o Chrome foi recriado e ganhou outro IP: vale o novo, o antigo deixa de ser recusado
+com_nomes({"browserless": ["172.21.0.9"]})
+check(pedido("172.21.0.9") == (403, False) and pedido(CHROME) == (200, True),
+      "conteiner recriado com outro IP: o novo e recusado, o antigo nao")
+
+# Chrome fora do ar / instalacao sem Docker: nada e recusado e nada quebra
+com_nomes({})
+check(pedido(CHROME) == (200, True), "nome do Chrome nao resolve: ninguem e recusado")
+com_nomes({"browserless": ["127.0.0.1", "::1"]})
+check(pedido("192.168.0.20") == (200, True) and not seguranca._navegador["ips"],
+      "Chrome na propria maquina (sem Docker): nao da para separar, nao recusa")
+config_url = config.BROWSERLESS_URL
+config.BROWSERLESS_URL = "http://chrome.interno:3000"
+com_nomes({"chrome.interno": ["10.0.0.7"]})
+check(pedido("10.0.0.7") == (403, False) and consultas[-1] == "chrome.interno",
+      "BROWSERLESS_URL com outro nome: e esse o endereco recusado")
+config.BROWSERLESS_URL = config_url
+com_nomes({})
 
 # ---------- app de verdade (middleware ligado) ----------
 init_db()
