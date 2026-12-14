@@ -97,7 +97,9 @@ def pronto(attempts: int = 1, delay: float = 2.0) -> bool:
 def salvar(origem, key: str) -> None:
     """Grava `origem` (arquivo binario aberto) em <pasta>/<key>. Escrita atomica:
     grava num temporario ao lado e renomeia — um arquivo pela metade (queda de
-    energia, disco cheio) nunca fica com o nome final."""
+    energia, disco cheio) nunca fica com o nome final. O conteudo vai para o
+    disco (fsync) ANTES do rename: sem isso, numa queda de energia o nome final
+    podia aparecer com o arquivo vazio."""
     destino = caminho(key)
     destino.parent.mkdir(parents=True, exist_ok=True)
     origem.seek(0)
@@ -105,6 +107,8 @@ def salvar(origem, key: str) -> None:
     try:
         with os.fdopen(fd, "wb") as f:
             shutil.copyfileobj(origem, f, 1024 * 1024)
+            f.flush()
+            os.fsync(f.fileno())
         # mkstemp cria com permissao 600 (so o dono le): os arquivos baixados
         # precisam ser legiveis por quem acessa a pasta (SSH, pagina de arquivos)
         os.chmod(tmp, 0o644)
@@ -115,7 +119,21 @@ def salvar(origem, key: str) -> None:
         except OSError:
             pass
         raise
+    _fsync_pasta(destino.parent)  # o rename em si tambem precisa chegar ao disco
     origem.seek(0)
+
+
+def _fsync_pasta(pasta) -> None:
+    try:
+        fd = os.open(pasta, os.O_RDONLY)
+    except OSError:
+        return  # Windows nao abre pasta assim (la o NTFS ja registra o rename)
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def salvar_bytes(dados: bytes, key: str) -> None:
