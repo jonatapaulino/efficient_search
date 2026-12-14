@@ -67,5 +67,17 @@ except OSError:
 check(not storage.existe("SESPA/parcial.pdf") and not any("parcial" in k for k in storage.listar()),
       "falha no meio da gravacao nao deixa arquivo pela metade")
 
+# o conteudo vai para o disco ANTES do rename (queda de energia nao deixa o nome final vazio)
+ordem = []
+fsync_real, replace_real = storage.os.fsync, storage.os.replace
+storage.os.fsync = lambda fd: ordem.append("fsync") or fsync_real(fd)
+storage.os.replace = lambda a, b: ordem.append("rename") or replace_real(a, b)
+try:
+    storage.salvar(io.BytesIO(b"%PDF-1 duravel"), "SESPA/duravel.pdf")
+finally:
+    storage.os.fsync, storage.os.replace = fsync_real, replace_real
+check(ordem[:2] == ["fsync", "rename"] and storage.tamanho("SESPA/duravel.pdf") == 14,
+      f"fsync do conteudo antes do rename ({ordem})")
+
 print("\nRESULTADO:", "tudo OK" if falhas == 0 else f"{falhas} falha(s)")
 raise SystemExit(1 if falhas else 0)
