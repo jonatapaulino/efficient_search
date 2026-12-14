@@ -25,7 +25,19 @@ except ValueError:
     check(True, "e-mail invalido e recusado")
 
 # --- configuracao: grava protegida, nao mostra a senha, exige o minimo para ativar ---
-notificacoes.CAMINHO = os.path.join(os.environ["ARQUIVOS_DIR"], ".notificacoes", "config.json")
+from pathlib import Path  # noqa: E402
+
+raiz = Path(os.environ["ARQUIVOS_DIR"]).resolve()
+cam = Path(notificacoes.CAMINHO).resolve()
+check(raiz not in cam.parents, f"config do e-mail (com a senha) fica fora da pasta de arquivos ({cam})")
+# versao antiga gravava em <arquivos>/.notificacoes/config.json: migra na primeira leitura
+antigo = Path(notificacoes.CAMINHO_ANTIGO)
+antigo.parent.mkdir(parents=True, exist_ok=True)
+antigo.write_text('{"smtp_host": "smtp.velho.com", "smtp_senha": "s1"}', encoding="utf-8")
+c0 = notificacoes.carregar()
+check(c0["smtp_host"] == "smtp.velho.com" and not antigo.exists() and cam.exists(),
+      "config antiga migrada para a pasta de segredos (e apagada da pasta de arquivos)")
+os.remove(cam)
 try:
     notificacoes.salvar({"ativa": True, "destinatarios": "a@x.com"})
     check(False, "ativar sem servidor/painel deveria dar erro")
@@ -41,6 +53,19 @@ if os.name == "posix":
     check(stat.S_IMODE(os.stat(notificacoes.CAMINHO).st_mode) == 0o600, "arquivo com a senha so o dono le (0600)")
 cfg2 = notificacoes.salvar({"smtp_senha": "", "ativa": False})
 check(cfg2["smtp_senha"] == "segredo" and not cfg2["ativa"], "senha vazia mantem a que ja existia")
+cfg2 = notificacoes.salvar({"smtp_host": "SMTP.X.COM", "smtp_porta": 465, "smtp_senha": ""})
+check(cfg2["smtp_senha"] == "segredo", "mesmo servidor (so mudou a porta/maiusculas): mantem a senha")
+try:
+    notificacoes.salvar({"smtp_host": "smtp.outro-servidor.com", "smtp_senha": ""})
+    ok = False
+except ValueError as exc:
+    ok = "digite a senha de novo" in str(exc)
+check(ok and notificacoes.carregar()["smtp_host"].lower() == "smtp.x.com",
+      "trocar o servidor sem digitar a senha e recusado (a senha nao vai para outro servidor)")
+cfg2 = notificacoes.salvar({"smtp_host": "smtp.outro-servidor.com", "smtp_senha": "nova"})
+check(cfg2["smtp_senha"] == "nova", "trocar o servidor com a senha nova funciona")
+cfg2 = notificacoes.salvar({"smtp_host": "smtp.x.com", "smtp_porta": 587, "smtp_senha": "segredo"})
+check(cfg2["smtp_host"] == "smtp.x.com" and cfg2["smtp_senha"] == "segredo", "volta ao servidor original")
 
 # --- texto do e-mail ---
 grupos = [{"fonte": "SEPLAD", "total": 3, "itens": [{"id": "abc", "nome": "a.pdf", "bytes": 2048},

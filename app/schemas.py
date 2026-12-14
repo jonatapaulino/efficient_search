@@ -6,7 +6,7 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from app.coleta import ColetaConfig
+from app.coleta import ColetaConfig, oculta_cabecalhos
 from app.models import DownloadStatus, JobStatus
 
 
@@ -190,3 +190,11 @@ class SecretariaOut(BaseModel):
     coleta: Optional[dict] = None
     agendada: bool = False
     agenda_hora: str = "06:00"
+
+    @field_validator("coleta")
+    @classmethod
+    def _sem_segredos(cls, v: Optional[dict]) -> Optional[dict]:
+        """O painel nunca recebe o valor dos cabecalhos (chaves de API)."""
+        if v and v.get("cabecalhos"):
+            v = {**v, "cabecalhos": oculta_cabecalhos(str(v["cabecalhos"]))}
+        return v

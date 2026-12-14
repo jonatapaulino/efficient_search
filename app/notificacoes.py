@@ -1,9 +1,9 @@
 """Aviso por e-mail quando o servidor recebe arquivos novos.
 
 A configuracao (destinatarios, servidor de e-mail, senha) fica num arquivo
-protegido (0600) ao lado dos arquivos baixados, igual a conta do Drive: nada de
-.env nem de codigo. O envio e UM e-mail por coleta, com a lista dos arquivos novos
-e um link para baixar cada um (nao anexa arquivo: e-mail nao aguenta o tamanho).
+protegido (0600) na pasta de segredos, igual a conta do Drive: nada de .env nem
+de codigo. O envio e UM e-mail por coleta, com a lista dos arquivos novos e um
+link para baixar cada um (nao anexa arquivo: e-mail nao aguenta o tamanho).
 """
 import json
 import logging
@@ -14,11 +14,13 @@ import ssl
 from email.message import EmailMessage
 from html import escape
 
-from app import config
+from app import config, segredos
 
 log = logging.getLogger(__name__)
 
-CAMINHO = os.getenv("NOTIFICACOES_CONFIG", os.path.join(config.ARQUIVOS_DIR, ".notificacoes", "config.json"))
+CAMINHO = os.getenv("NOTIFICACOES_CONFIG") or os.path.join(config.SEGREDOS_DIR, "notificacoes.json")
+# local das versoes anteriores (dentro da pasta de arquivos): migrado na 1a leitura
+CAMINHO_ANTIGO = os.path.join(config.ARQUIVOS_DIR, ".notificacoes", "config.json")
 MAX_LISTA = 60  # arquivos listados por e-mail; o resto vira "e mais N"
 _EMAIL = re.compile(r"^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$")
 
@@ -51,16 +53,21 @@ def lista_de_emails(texto) -> list[str]:
 
 
 def carregar() -> dict:
+    segredos.migra(CAMINHO_ANTIGO, CAMINHO)
     try:
         with open(CAMINHO, encoding="utf-8") as f:
             dados = json.load(f)
     except (OSError, ValueError):
         dados = {}
+    if not isinstance(dados, dict):
+        dados = {}
     return {**PADRAO, **{k: v for k, v in dados.items() if k in PADRAO}}
 
 
 def salvar(dados: dict) -> dict:
-    """Valida e grava. Senha vazia mantem a ja gravada (o painel nunca a mostra)."""
+    """Valida e grava. Senha vazia mantem a ja gravada (o painel nunca a mostra),
+    MAS so para o mesmo servidor: trocar o servidor de e-mail exige digitar a
+    senha de novo — senao a senha guardada seria entregue ao servidor novo."""
     atual = carregar()
     novo = {**atual}
     if "destinatarios" in dados:
@@ -75,6 +82,11 @@ def salvar(dados: dict) -> dict:
         novo["smtp_porta"] = porta
     if dados.get("smtp_senha"):
         novo["smtp_senha"] = str(dados["smtp_senha"])
+    elif str(novo["smtp_host"] or "").lower() != str(atual["smtp_host"] or "").lower() and atual["smtp_senha"]:
+        if novo["smtp_usuario"]:
+            raise ValueError("Ao trocar o servidor de e-mail, digite a senha de novo "
+                             "(por segurança, a senha guardada não é enviada a outro servidor)")
+        novo["smtp_senha"] = ""  # servidor novo sem login: a senha antiga nao serve mais
     if novo["url_painel"] and not re.match(r"^https?://", novo["url_painel"]):
         raise ValueError("O endereço do painel deve começar com http:// ou https://")
     novo["url_painel"] = novo["url_painel"].rstrip("/")
@@ -85,10 +97,7 @@ def salvar(dados: dict) -> dict:
                                  ("endereço do painel", novo["url_painel"])) if not v]
         if faltam:
             raise ValueError("Para ativar, preencha: " + ", ".join(faltam))
-    os.makedirs(os.path.dirname(CAMINHO), mode=0o700, exist_ok=True)
-    fd = os.open(CAMINHO, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(novo, f, ensure_ascii=False)
+    segredos.grava(CAMINHO, json.dumps(novo, ensure_ascii=False))
     return novo
 
 

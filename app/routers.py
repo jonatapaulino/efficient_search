@@ -475,26 +475,50 @@ def update_secretaria(sec_id: uuid.UUID, req: SecretariaUpdate, s: Session = Dep
     return sec
 
 
+def _com_cabecalhos_guardados(cfg: coleta.ColetaConfig, sec: Optional[Secretaria]) -> coleta.ColetaConfig:
+    """O painel recebe os cabecalhos mascarados: o que volta com a mascara
+    recebe o valor guardado na fonte (mesmo nome de cabecalho)."""
+    guardado = (sec.coleta or {}).get("cabecalhos", "") if sec is not None else ""
+    if coleta.MASCARA not in cfg.cabecalhos:
+        return cfg
+    try:
+        return coleta.ColetaConfig(**{**cfg.model_dump(),
+                                      "cabecalhos": coleta.restaura_cabecalhos(cfg.cabecalhos, guardado)})
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+
+
 @router.post("/coletas/testar")
-def testar_coleta(cfg: coleta.ColetaConfig):
-    """Pre-visualiza a coleta (1a pagina, sem gravar nada): colunas + primeiras linhas."""
+def testar_coleta(cfg: coleta.ColetaConfig, fonte: Optional[uuid.UUID] = None,
+                  s: Session = Depends(get_session)):
+    """Pre-visualiza a coleta (1a pagina, sem gravar nada): colunas + primeiras linhas.
+    `fonte` = id da fonte em edicao (os cabecalhos mascarados usam os guardados)."""
+    sec = s.get(Secretaria, fonte) if fonte else None
+    cfg = _com_cabecalhos_guardados(cfg, sec if sec is not None and sec.tipo == "coleta" else None)
     try:
         return coleta.testar(cfg)
     except Exception as exc:
-        log.info("Teste de coleta falhou: %s", exc)
+        log.info("Teste de coleta falhou: %s", _sem_token(str(exc)))
         raise HTTPException(400, _erro_legivel(exc))
+
+
+def _sem_token(texto: str) -> str:
+    """Tira o token do Chrome headless (vai na URL do servico) das mensagens."""
+    import re
+
+    return re.sub(r"(?i)([?&]token=)[^&\s'\"]+", r"\1***", texto)
 
 
 def _erro_legivel(exc: Exception) -> str:
     import httpx
 
     if isinstance(exc, httpx.HTTPStatusError):
-        return f"O site respondeu HTTP {exc.response.status_code} para {exc.request.url}"
+        return _sem_token(f"O site respondeu HTTP {exc.response.status_code} para {exc.request.url}")
     if isinstance(exc, httpx.HTTPError):
-        return f"Nao consegui acessar o site: {exc}"
+        return _sem_token(f"Nao consegui acessar o site: {exc}")
     if isinstance(exc, ValueError) and "Expecting value" in str(exc):
         return "A resposta nao e JSON — se e uma pagina web, use o modo 'tabela HTML'"
-    return str(exc)
+    return _sem_token(str(exc))
 
 
 def _destino_ok(cfg: coleta.ColetaConfig) -> None:
@@ -527,6 +551,7 @@ def update_coleta(sec_id: uuid.UUID, cfg: coleta.ColetaConfig, s: Session = Depe
     sec = s.get(Secretaria, sec_id)
     if sec is None or sec.tipo != "coleta":
         raise HTTPException(404, "Fonte de coleta nao encontrada")
+    cfg = _com_cabecalhos_guardados(cfg, sec)
     _destino_ok(cfg)
     sec.url_base = cfg.url[:255]
     sec.coleta_json = cfg.model_dump_json()
@@ -773,14 +798,12 @@ def drive_enviar(req: DriveEnvio, s: Session = Depends(get_session)):
     pasta_id = pasta_drive_do_link(req.link)
     if not pasta_id:
         raise HTTPException(400, "Link inválido: cole o link da PASTA do Drive (…/drive/folders/…)")
-    sub = req.subpasta.strip().strip("/")
-    if sub:
-        try:
-            ok = storage.caminho(sub).is_dir()
-        except ValueError:
-            ok = False
-        if not ok:
-            raise HTTPException(400, f"A pasta '{sub}' não existe nos arquivos guardados")
+    try:
+        sub = storage.subpasta_visivel(req.subpasta)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if sub and not storage.caminho(sub).is_dir():
+        raise HTTPException(400, f"A pasta '{sub}' não existe nos arquivos guardados")
     rodando = s.execute(select(func.count(ScrapingJob.id)).where(
         ScrapingJob.tipo == "drive", ScrapingJob.status == JobStatus.RUNNING)).scalar_one()
     if rodando:

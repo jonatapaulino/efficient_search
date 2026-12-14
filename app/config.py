@@ -47,10 +47,22 @@ MINIO_SECURE = os.getenv("MINIO_SECURE", "false").lower() == "true"
 # LOCAL_EXPORT_DIR e o nome antigo da mesma configuracao (ainda aceito).
 ARQUIVOS_DIR = os.getenv("ARQUIVOS_DIR") or os.getenv("LOCAL_EXPORT_DIR") or "/downloads"
 LOCAL_EXPORT_DIR = ARQUIVOS_DIR  # compatibilidade com o codigo/.env antigos
-# Envio ao Google Drive (rclone dentro da imagem). A configuracao com a
-# autorizacao da conta fica escondida na pasta de arquivos (nao aparece no painel)
+# Segredos (autorizacao do Google Drive, senha do e-mail de aviso): pasta PROPRIA,
+# fora da pasta de arquivos — nada que lista, compacta ou envia os arquivos chega
+# neles. No docker-compose e o volume 'segredos-data'. Ver app/segredos.py.
+SEGREDOS_DIR = os.getenv("SEGREDOS_DIR", "/segredos")
+# Envio ao Google Drive (rclone dentro da imagem)
 RCLONE_BIN = os.getenv("RCLONE_BIN", "rclone")
-RCLONE_CONFIG = os.getenv("RCLONE_CONFIG", os.path.join(ARQUIVOS_DIR, ".drive", "rclone.conf"))
+RCLONE_CONFIG = os.getenv("RCLONE_CONFIG") or os.path.join(SEGREDOS_DIR, "rclone.conf")
+# onde as versoes anteriores guardavam a autorizacao (migrada na primeira leitura)
+RCLONE_CONFIG_ANTIGO = os.path.join(ARQUIVOS_DIR, ".drive", "rclone.conf")
+
+# Enderecos (nomes) pelos quais o painel e aberto, alem de localhost e de IPs:
+# ex. PAINEL_HOSTS=painel.exemplo.gov.br (publicado por tunel/proxy). Pedidos com
+# outro nome sao recusados (protege contra DNS rebinding). '*' desliga a checagem.
+PAINEL_HOSTS = [
+    h.strip().lower() for h in os.getenv("PAINEL_HOSTS", "").replace(";", ",").split(",") if h.strip()
+]
 
 BROWSERLESS_URL = os.getenv("BROWSERLESS_URL", "http://browserless:3000")
 BROWSERLESS_TOKEN = os.getenv("BROWSERLESS_TOKEN", "scraper")

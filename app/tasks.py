@@ -23,7 +23,9 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError, OperationalError as SAOperationalError
 from urllib3.exceptions import HTTPError as Urllib3HTTPError
 
-from app import auto_dados, broker, coleta, config, drive, http_client, notificacoes, spa_js, storage, transparencia
+from app import (
+    auto_dados, broker, coleta, config, drive, http_client, notificacoes, segredos, spa_js, storage, transparencia,
+)
 from app.celery_app import celery
 from app.database import SessionLocal, init_db
 from app.models import (
@@ -2111,6 +2113,7 @@ def pasta_drive_do_link(link: str) -> str | None:
 
 
 def drive_conectado() -> bool:
+    segredos.migra(config.RCLONE_CONFIG_ANTIGO, config.RCLONE_CONFIG)
     try:
         with open(config.RCLONE_CONFIG, encoding="utf-8") as f:
             return "[gdrive]" in f.read()
@@ -2119,26 +2122,22 @@ def drive_conectado() -> bool:
 
 
 def salvar_conexao_drive(token: str) -> None:
-    """Grava a autorizacao da conta Google (o codigo do 'rclone authorize drive')."""
+    """Grava a autorizacao da conta Google (o codigo do 'rclone authorize drive')
+    na pasta de segredos — nunca dentro da pasta de arquivos."""
     t = (token or "").strip()
     i, j = t.find("{"), t.rfind("}")
     if i < 0 or j < i:
         raise ValueError("Código inválido: cole o texto que começa com {\"access_token\"")
     dados = json.loads(t[i:j + 1])
-    if not dados.get("refresh_token"):
+    if not isinstance(dados, dict) or not dados.get("refresh_token"):
         raise ValueError("Código incompleto: falta o refresh_token (copie o texto inteiro)")
-    os.makedirs(os.path.dirname(config.RCLONE_CONFIG), mode=0o700, exist_ok=True)
     conteudo = f"[gdrive]\ntype = drive\nscope = drive\ntoken = {json.dumps(dados, separators=(',', ':'))}\n"
-    fd = os.open(config.RCLONE_CONFIG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(conteudo)
+    segredos.grava(config.RCLONE_CONFIG, conteudo)
+    segredos.apaga(config.RCLONE_CONFIG_ANTIGO)  # uma autorizacao antiga nao volta pela migracao
 
 
 def desconectar_drive() -> None:
-    try:
-        os.remove(config.RCLONE_CONFIG)
-    except OSError:
-        pass
+    segredos.apaga(config.RCLONE_CONFIG, config.RCLONE_CONFIG_ANTIGO)
 
 
 def _grava_progresso(job_id, **dados) -> None:
@@ -2167,9 +2166,17 @@ def enviar_drive(self, payload: dict):
     import subprocess
 
     job_id = uuid.UUID(payload["job_id"])
-    sub = (payload.get("subpasta") or "").strip("/")
     if _job_cancelado(job_id):
         return
+    try:
+        # de novo aqui (a rota ja valida): a mensagem pode vir de um requeue ou
+        # de fora do painel, e pasta oculta (segredos antigos) nunca vai ao Drive
+        sub = storage.subpasta_visivel(payload.get("subpasta"))
+    except ValueError as exc:
+        _encerra_drive(job_id, False, {"fase": "falhou", "subpasta": str(payload.get("subpasta"))[:200],
+                                       "erro": str(exc)})
+        return
+    segredos.migra(config.RCLONE_CONFIG_ANTIGO, config.RCLONE_CONFIG)
     origem = storage.caminho(sub) if sub else storage.raiz()
     cmd = [
         config.RCLONE_BIN, "copy", str(origem), f"gdrive:{sub}" if sub else "gdrive:",

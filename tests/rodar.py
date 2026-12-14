@@ -43,11 +43,13 @@ def main() -> int:
         with _admin() as c:
             c.execute(f'DROP DATABASE IF EXISTS "{banco}"')
             c.execute(f'CREATE DATABASE "{banco}"')
-        with tempfile.TemporaryDirectory(prefix="arquivos-") as pasta:
+        with tempfile.TemporaryDirectory(prefix="arquivos-") as pasta, \
+                tempfile.TemporaryDirectory(prefix="segredos-") as segredos:
             env = {
                 **os.environ,
                 "POSTGRES_DB": banco,
                 "ARQUIVOS_DIR": pasta,
+                "SEGREDOS_DIR": segredos,
                 "PYTHONPATH": str(RAIZ),
                 "PYTHONDONTWRITEBYTECODE": "1",
                 # sem broker de proposito: os testes cobrem o caminho "RabbitMQ fora do ar"
@@ -66,13 +68,14 @@ def main() -> int:
             dur = time.monotonic() - inicio
         with _admin() as c:
             c.execute(f'DROP DATABASE IF EXISTS "{banco}" WITH (FORCE)')
-        linhas = [ln for ln in r.stdout.splitlines() if ln.startswith(("OK", "FALHA"))]
+        # so as linhas de verificacao ('OK   ...' / 'FALHA ...'): 'FALHAS: 0' nao conta
+        linhas = [ln for ln in r.stdout.splitlines() if ln.startswith(("OK ", "FALHA "))]
         ok = r.returncode == 0
         print(f"{'✔' if ok else '✘'} {suite.stem:<20} {len(linhas):>3} verificações  {dur:5.1f}s")
         if not ok:
             falhas.append(suite.stem)
             for ln in r.stdout.splitlines():
-                if ln.startswith("FALHA"):
+                if ln.startswith("FALHA "):
                     print(f"    {ln}")
             erro = "\n".join(ln for ln in r.stderr.splitlines() if not ln.startswith('{"ts"'))
             if erro.strip():

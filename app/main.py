@@ -13,6 +13,7 @@ from app import broker, config, json_logging, storage
 from app.database import SessionLocal, engine, init_db
 from app.models import Secretaria
 from app.routers import router
+from app.seguranca import ProtecaoDeOrigem
 
 json_logging.setup()
 log = logging.getLogger(__name__)
@@ -109,6 +110,10 @@ async def _ui_sem_cache(request, call_next):
     if request.url.path.startswith("/ui"):
         resp.headers["Cache-Control"] = "no-cache"
     return resp
+
+
+# por ultimo = a camada mais externa: recusa pedidos de outros sites antes de tudo
+app.add_middleware(ProtecaoDeOrigem)
 
 
 app.mount("/ui", StaticFiles(directory=Path(__file__).parent / "static", html=True), name="ui")

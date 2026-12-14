@@ -38,6 +38,44 @@ def caminho(key: str) -> Path:
     return p
 
 
+def subpasta_visivel(sub) -> str:
+    """Normaliza uma subpasta escolhida pelo usuario ('SESPA/folha', ' /SESPA/ ')
+    e recusa (ValueError) o que nao e pasta de dados: '..', qualquer parte oculta
+    ('.drive', '.notificacoes') e pastas de sistema no 1o nivel ('_manutencao').
+    '' = a pasta inteira. Nao confere se a pasta existe."""
+    import re
+
+    partes = [p for p in re.split(r"[\\/]+", str(sub or "").strip()) if p not in ("", ".")]
+    for i, p in enumerate(partes):
+        if p.startswith(".") or (i == 0 and p.startswith("_")):
+            raise ValueError(f"A pasta '{'/'.join(partes)}' não pode ser escolhida (pasta interna do sistema)")
+    rel = "/".join(partes)
+    if rel:
+        caminho(rel)  # recusa o que escapa da pasta (ex.: link simbolico)
+    return rel
+
+
+def nome_arquivo_seguro(nome, padrao: str = "arquivo", max_len: int = 120) -> str:
+    """Nome de arquivo para gravar a partir de um texto de terceiros (titulo de
+    anexo, nome vindo de API): so o nome final (sem pastas nem '..'), sem acento,
+    so letras/numeros/'.'/'_'/'-', nunca oculto ('.x') nem vazio, com tamanho
+    limitado e a extensao preservada."""
+    import re
+    import unicodedata
+
+    base = re.split(r"[\\/]", str(nome or ""))[-1]
+    base = unicodedata.normalize("NFKD", base).encode("ascii", "ignore").decode()
+    base = re.sub(r"[^A-Za-z0-9._-]+", "_", base)
+    base = re.sub(r"_+", "_", base).strip("._- ")
+    if not base:
+        return padrao
+    stem, ext = os.path.splitext(base)
+    if not re.fullmatch(r"\.[A-Za-z0-9]{1,10}", ext or "."):
+        stem, ext = base, ""
+    stem = stem[: max(1, max_len - len(ext))].rstrip("._-")
+    return (stem or padrao) + ext
+
+
 def pronto(attempts: int = 1, delay: float = 2.0) -> bool:
     """A pasta existe e aceita escrita."""
     import time
