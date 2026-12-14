@@ -30,7 +30,7 @@ from urllib.parse import urlparse
 import httpcore
 import httpx
 
-from app import config
+from app import config, tls
 
 log = logging.getLogger(__name__)
 
@@ -180,19 +180,37 @@ def checa_url(url: str) -> None:
             raise DestinoBloqueado(_mensagem(f"{host} ({ip})"))
 
 
+def _ips_conferidos(host, port) -> list:
+    """Os IPs de `host`, ja conferidos (DestinoBloqueado se algum e interno)."""
+    h = _normaliza(host)
+    checa_nome(h)
+    ips = _resolve(h, port)
+    if not ips:
+        raise httpcore.ConnectError(f"não consegui resolver o nome {h}")
+    if not _liberado(h):
+        for ip in ips:
+            if ip_bloqueado(ip) and not _liberado(ip=ip):
+                raise DestinoBloqueado(_mensagem(f"{h} ({ip})"))
+    return ips
+
+
+def abre_conferido(host: str, porta: int, prazo: float = 10.0) -> socket.socket:
+    """Socket TCP para `host` aberto no IP conferido — para o que nao passa
+    pelo httpx (a leitura do certificado do site, em app/tls.py)."""
+    ultimo: Optional[Exception] = None
+    for ip in _ips_conferidos(host, porta):
+        try:
+            return socket.create_connection((str(ip), porta), timeout=prazo)
+        except OSError as e:
+            ultimo = e
+    raise ultimo
+
+
 class _RedeSegura(httpcore.SyncBackend):
     """Abre a conexao TCP no IP conferido (o TLS continua usando o nome)."""
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
-        h = _normaliza(host)
-        checa_nome(h)
-        ips = _resolve(h, port)
-        if not ips:
-            raise httpcore.ConnectError(f"não consegui resolver o nome {h}")
-        if not _liberado(h):
-            for ip in ips:
-                if ip_bloqueado(ip) and not _liberado(ip=ip):
-                    raise DestinoBloqueado(_mensagem(f"{h} ({ip})"))
+        ips = _ips_conferidos(host, port)
         ultimo: Optional[Exception] = None
         for ip in ips:
             try:
@@ -204,11 +222,27 @@ class _RedeSegura(httpcore.SyncBackend):
 
 
 class TransporteSeguro(httpx.HTTPTransport):
-    """HTTPTransport do httpx com a conexao passando por _RedeSegura."""
+    """HTTPTransport do httpx com a conexao passando por _RedeSegura e o TLS
+    de app/tls.py (certificado sempre conferido)."""
 
     def __init__(self, **kw):
+        kw.setdefault("verify", tls.contexto())
         super().__init__(**kw)
         self._pool._network_backend = _RedeSegura()
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        try:
+            return super().handle_request(request)
+        except httpx.ConnectError as exc:
+            # o site nao mandou a cadeia inteira do certificado: busca o que
+            # falta (conferindo ate uma raiz ja confiavel) e tenta mais uma vez.
+            # A falha foi na abertura da conexao: nada do pedido chegou a sair.
+            if not tls.falta_emissor(exc):
+                raise
+            host = request.url.raw_host.decode("ascii", "ignore")
+            if not tls.completa_cadeia(host, request.url.port or 443, abre_conferido):
+                raise
+        return super().handle_request(request)
 
 
 def proxy_do_ambiente() -> bool:

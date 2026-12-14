@@ -4,7 +4,7 @@ import re
 
 import httpx
 
-from app import config, rede
+from app import config, rede, tls
 
 log = logging.getLogger(__name__)
 
@@ -40,6 +40,7 @@ def new_client(interno: bool = False, **kwargs) -> httpx.Client:
             ganchos = {k: list(v) for k, v in (kwargs.pop("event_hooks", None) or {}).items()}
             ganchos.setdefault("request", []).insert(0, rede.confere_pedido)
             kwargs["event_hooks"] = ganchos
+            kwargs.setdefault("verify", tls.contexto())
         else:
             # sem proxy: a conexao abre no IP conferido (sem brecha de DNS)
             kwargs.setdefault("transport", rede.TransporteSeguro())
@@ -79,12 +80,18 @@ def texto(resp: httpx.Response, corpo: bytes) -> str:
     return corpo.decode(resp.encoding or "utf-8", errors="replace")
 
 
-def get(client: httpx.Client, url: str, limite: int | None = None) -> tuple[httpx.Response, bytes]:
-    """GET com teto de bytes (le_com_teto). Devolve (resposta, corpo); erro
-    HTTP sobe como httpx.HTTPStatusError."""
-    with client.stream("GET", url) as resp:
+def pedido(client: httpx.Client, metodo: str, url: str, limite: int | None = None,
+           **extras) -> tuple[httpx.Response, bytes]:
+    """Pedido com teto de bytes (le_com_teto). Devolve (resposta, corpo); erro
+    HTTP sobe como httpx.HTTPStatusError. `extras`: content=, headers=..."""
+    with client.stream(metodo, url, **extras) as resp:
         resp.raise_for_status()
         return resp, le_com_teto(resp, limite)
+
+
+def get(client: httpx.Client, url: str, limite: int | None = None) -> tuple[httpx.Response, bytes]:
+    """GET com teto de bytes — ver pedido()."""
+    return pedido(client, "GET", url, limite)
 
 
 # hosts que nao conectam em http:// mas respondem em https:// (ex.: saude.pa.gov.br):

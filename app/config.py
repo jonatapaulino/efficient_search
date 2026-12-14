@@ -128,6 +128,21 @@ ARQUIVO_MAX_BYTES = _int("ARQUIVO_MAX_BYTES", 1024 * 1024 * 1024)
 # Maior pagina/resposta lida para a memoria (HTML do crawl, API ou tabela da
 # coleta, pagina renderizada)
 RESPOSTA_MAX_BYTES = _int("RESPOSTA_MAX_BYTES", 100 * 1024 * 1024)
+# Coleta de CSV/planilha dentro de .zip: maior arquivo aceito depois de
+# descompactado (o CSV e lido em fluxo, sem ir para o disco nem para a memoria;
+# o teto so impede que um .zip malicioso ocupe o worker por horas)
+DESCOMPACTADO_MAX_BYTES = _int("DESCOMPACTADO_MAX_BYTES", 16 * 1024 * 1024 * 1024)
+# Coleta generica com variaveis na URL (um pedido por municipio, por ano...):
+# maximo de combinacoes numa fonte
+COLETA_MAX_COMBINACOES = _int("COLETA_MAX_COMBINACOES", 2000)
+# TLS da coleta (app/tls.py), sempre com o certificado conferido. Os dois
+# ajustes abaixo sao os que os navegadores fazem; sem eles varios sites
+# oficiais abrem no navegador e falham aqui. "false" desliga.
+# - cifras RSA+AES-GCM como ultimo recurso (servidores antigos)
+TLS_CIFRAS_ANTIGAS = os.getenv("TLS_CIFRAS_ANTIGAS", "true").strip().lower() not in ("0", "false", "nao", "no", "off")
+# - servidor que nao manda o certificado intermediario: busca no endereco que
+#   o proprio certificado indica (a raiz continua tendo de ser confiavel)
+TLS_COMPLETA_CADEIA = os.getenv("TLS_COMPLETA_CADEIA", "true").strip().lower() not in ("0", "false", "nao", "no", "off")
 # Downloads ".zip" de tarefas montados ao mesmo tempo no painel (cada um le
 # todos os arquivos da tarefa do disco); acima disso, "tente de novo"
 ZIP_SIMULTANEOS = max(1, _int("ZIP_SIMULTANEOS", 2))
