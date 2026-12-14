@@ -23,7 +23,7 @@ from typing import Iterator, Optional
 
 from app import coletores_comum as comum
 from app import config, http_client
-from app.erros import ErroTransitorio, RespostaInvalida
+from app.erros import ErroTransitorio, PaginaDeErro, RespostaInvalida
 
 log = logging.getLogger(__name__)
 
@@ -60,11 +60,20 @@ def folha_periods() -> list[dict]:
 
 def _num(v: str):
     """'9,328.00' (meses recentes) ou '1.641,70' (anos antigos) -> float.
-    Com os dois separadores, o decimal e o que aparece por ultimo; com um so,
-    grupo exato de 3 digitos e milhar ('1.641' -> 1641, antes virava 1.641).
-    O que nao e numero fica como texto."""
-    n = comum.numero(v)
-    return n if n is not None else v.strip()
+    O separador decimal e o que aparece por ultimo; o que nao e numero fica
+    como texto. Com um separador so, '1.500' continua 1.5, como sempre foi: o
+    portal escreve dinheiro com 2 casas nos dois formatos, e ler '1.500' como
+    milhar mudaria os campos de 3 casas (ex.: quantidades) e os numeros dos
+    arquivos ja coletados."""
+    s = v.strip()
+    if s.rfind(",") > s.rfind("."):
+        s = s.replace(".", "").replace(",", ".")
+    else:
+        s = s.replace(",", "")
+    try:
+        return float(s)
+    except ValueError:
+        return v.strip()
 
 
 def _decodifica(conteudo: bytes) -> str:
@@ -99,7 +108,7 @@ def _achar(padrao: str, texto: str, ctx: str, o_que: str) -> str:
     nao um AttributeError sem explicacao."""
     m = re.search(padrao, texto)
     if not m:
-        raise RespostaInvalida(f"{ctx}: {o_que} nao encontrado na pagina")
+        raise PaginaDeErro(f"{ctx}: {o_que} nao encontrado na pagina")
     return m.group(1)
 
 
@@ -109,7 +118,7 @@ def exporta_csv(client, app: str, pagina_grade: str = "", params: Optional[dict]
     ctx = f"TCM-PA {app}"
     pagina = _get(client, f"{url_app}/{pagina_grade}", ctx, params=params or {}).text
     if 'name="Fexport"' not in pagina:
-        raise RespostaInvalida(f"TCM-PA: grade {app} sem exportacao")
+        raise PaginaDeErro(f"TCM-PA: grade {app} sem exportacao")
     init = _achar(r'name="script_case_init" value="(\d+)"', pagina, ctx, "script_case_init")
     fexp = pagina[pagina.find('name="Fexport"'):]
     token = html.unescape(_achar(r'name="csrf_token" value="([^"]*)"', fexp, ctx, "csrf_token"))
@@ -138,14 +147,14 @@ def _baixa_export(client, app: str, init: str, token: Optional[str] = None,
     for _ in range(600):
         p = comum.json_de(_get(client, f"{BASE}{progresso}", ctx, headers=h), f"{ctx} progresso")
         if not isinstance(p, dict):
-            raise RespostaInvalida(f"{ctx}: progresso fora do formato")
+            raise PaginaDeErro(f"{ctx}: progresso fora do formato")
         if p.get("complete"):
             if not p.get("link"):
                 raise ErroTransitorio(f"TCM-PA: exportacao sem arquivo ({p.get('message')})")
             r = _get(client, f"{BASE}{p['link']}", ctx, headers=h)
             texto = _decodifica(r.content)
             if re.match(r"\s*<(!doctype|html|\?xml|head|body)", texto[:200], re.IGNORECASE):
-                raise RespostaInvalida(f"{ctx}: o 'CSV' baixado e uma pagina HTML (erro do portal)")
+                raise PaginaDeErro(f"{ctx}: o 'CSV' baixado e uma pagina HTML (erro do portal)")
             return texto
         time.sleep(_PAUSA_PROGRESSO)
     raise TimeoutError("TCM-PA: exportacao CSV nao terminou")
@@ -165,7 +174,7 @@ def pesquisa_csv(client, app: str, campos: dict) -> str:
     pesq = _get(client, ref, ctx).text
     i = pesq.find('<FORM name="F1"')
     if i < 0:
-        raise RespostaInvalida(f"{ctx}: pagina de pesquisa sem o formulario F1")
+        raise PaginaDeErro(f"{ctx}: pagina de pesquisa sem o formulario F1")
     form = pesq[i:pesq.find("</FORM>", i)]
     dados = {}
     for tag in re.findall(r"<(?:INPUT|input|SELECT|select)[^>]*>", form):
@@ -190,7 +199,7 @@ def _registros(texto: str) -> Iterator[dict]:
     linhas = _linhas_csv(texto)
     cab = next(linhas, None)
     if not cab or not any(c.strip() for c in cab):
-        raise RespostaInvalida("TCM-PA: CSV exportado sem a linha de cabecalho (arquivo vazio)")
+        raise PaginaDeErro("TCM-PA: CSV exportado sem a linha de cabecalho (arquivo vazio)")
     nomes = [_slug(c) for c in cab]
     for campos in linhas:
         if campos and any(x.strip() for x in campos):

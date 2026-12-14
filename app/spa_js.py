@@ -71,23 +71,18 @@ MAX_NIVEL_PASTA = 3
 _CHUNK = re.compile(r"\./([A-Za-z0-9_.-]+\.js)")
 
 
-# extensoes que o nome guardado ja pode trazer (as mesmas que
-# tasks._filename_from_url reconhece; com outra, o nome viraria um hash)
-_EXT_CONHECIDAS = (".pdf", ".zip", ".xlsx", ".docx", ".rar")
-
-
 def url_download(file_id: str, nome: str = "") -> str:
     """Link de download direto; `nome` (rotulo do documento) vai na query e
-    vira o nome do arquivo guardado. '.pdf' so e acrescentado quando o nome nao
-    termina numa extensao conhecida (antes 'planilha.xlsx' virava
-    'planilha.xlsx.pdf')."""
+    vira o nome do arquivo guardado. A URL e a chave de deduplicacao dos
+    documentos (e entra no nome do arquivo): NAO mudar o formato — senao todo
+    arquivo do Drive ja coletado volta como documento novo, baixado de novo e
+    avisado por e-mail. Por isso o '.pdf' continua sempre no fim do nome, mesmo
+    quando o rotulo ja traz extensao ('planilha.xlsx' -> 'planilha.xlsx.pdf')."""
     url = f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
     if nome:
         nome = re.sub(r"\s+", "_", nome.strip())
         nome = re.sub(r"[^\w.\-]+", "_", nome, flags=re.UNICODE).strip("_")[:120]
-        if not nome.lower().endswith(_EXT_CONHECIDAS):
-            nome += ".pdf"
-        url += f"&nome={quote(nome)}"
+        url += f"&nome={quote(nome)}.pdf"
     return url
 
 

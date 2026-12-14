@@ -31,7 +31,7 @@ from app import (
 )
 from app.celery_app import celery
 from app.database import SessionLocal, init_db
-from app.erros import ErroTransitorio
+from app.erros import ErroTransitorio, PaginaDeErro, RespostaInvalida
 from app.models import (
     ColetaFila,
     CrawledPage,
@@ -73,6 +73,9 @@ TRANSIENT_ERRORS = (
     # coletores: fonte fora do ar ou resposta fora do formato (nunca "sem dados")
     ErroTransitorio,
 )
+# RespostaInvalida de formato (nao PaginaDeErro): so esta(s) nova(s) tentativa(s)
+# — ver DeadLetterTask.retry
+RETRIES_FORMATO = 1
 
 DEAD_REQUEUEABLE = (
     "app.tasks.discover_page",
@@ -472,6 +475,19 @@ class DeadLetterTask(Task):
                 self.on_failure(exc, tid, args, kwargs, None)
                 return None
         return self.run(*args, **kwargs)
+
+    def retry(self, args=None, kwargs=None, exc=None, throw=True, eta=None, countdown=None,
+              max_retries=None, **options):
+        # Resposta fora do formato (RespostaInvalida que nao e pagina de erro) em
+        # geral nao muda sozinha: so RETRIES_FORMATO novas tentativas, nao as
+        # MAX_RETRIES — cada uma refaz a unidade inteira, com espera de ate 1 h.
+        # (sem passar max_retries ao Celery: ele o guarda na instancia da tarefa,
+        # e o valor valeria para as proximas execucoes do mesmo worker)
+        if (isinstance(exc, RespostaInvalida) and not isinstance(exc, PaginaDeErro)
+                and self.request.retries >= RETRIES_FORMATO):
+            raise exc
+        return super().retry(args=args, kwargs=kwargs, exc=exc, throw=throw, eta=eta,
+                             countdown=countdown, max_retries=max_retries, **options)
 
     def on_failure(self, exc, task_id, args, kwargs, einfo):
         payload = args[0] if args else kwargs

@@ -12,7 +12,16 @@ class ErroTransitorio(Exception):
 
 
 class RespostaInvalida(ErroTransitorio):
-    """A fonte respondeu, mas fora do formato esperado: pagina de erro com
-    HTTP 200, JSON sem a lista de registros, tabela sem cabecalho, pagina
-    intermediaria vazia... Tratar como "sem dados" apagaria o periodo em
-    silencio, entao e erro (e tentado de novo)."""
+    """A fonte respondeu, mas fora do formato esperado: JSON sem a lista de
+    registros, tabela sem cabecalho, campo que sumiu... Tratar como "sem dados"
+    apagaria o periodo em silencio, entao e erro. Em geral nao muda sozinho (a
+    API mudou): a tarefa tenta de novo UMA vez so (RETRIES_FORMATO em
+    tasks.py) e comum.tentar nao repete — nao as MAX_RETRIES de uma falha
+    passageira, que refariam a unidade inteira por ate uma hora."""
+
+
+class PaginaDeErro(RespostaInvalida):
+    """No lugar dos dados veio uma pagina ou corpo de erro: HTML com HTTP 200,
+    corpo vazio, envelope {'status': 500, 'error': ...}, pagina vazia no meio
+    da paginacao. Em geral passageiro (gateway, servidor reiniciando): tem
+    todas as novas tentativas, como um 5xx."""

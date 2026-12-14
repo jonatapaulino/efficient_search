@@ -19,7 +19,7 @@ from typing import Iterator, Optional
 
 from app import coletores_comum as comum
 from app import config, http_client
-from app.erros import RespostaInvalida
+from app.erros import PaginaDeErro, RespostaInvalida
 
 log = logging.getLogger(__name__)
 
@@ -142,7 +142,7 @@ def _tabela(pagina: str, contexto: str = "SIGPLAN") -> Iterator[dict]:
     if i < 0 or j < 0:
         if comum.aviso_sem_dados(_texto(pagina)):
             return
-        raise RespostaInvalida(f"{contexto}: resposta sem a tabela do relatorio e sem aviso de 'sem dados'")
+        raise PaginaDeErro(f"{contexto}: resposta sem a tabela do relatorio e sem aviso de 'sem dados'")
     nomes = _cabecalho(pagina[i:j])
     if not any(nomes):
         raise RespostaInvalida(f"{contexto}: cabecalho da tabela sem colunas")

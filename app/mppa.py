@@ -27,7 +27,7 @@ from websocket import WebSocketException
 
 from app import coletores_comum as comum
 from app import config
-from app.erros import ErroTransitorio, RespostaInvalida
+from app.erros import ErroTransitorio, PaginaDeErro, RespostaInvalida
 
 log = logging.getLogger(__name__)
 
@@ -71,9 +71,12 @@ class _SemValor(RuntimeError):
 
 
 # falhas do motor/conexao que valem nova tentativa (e, esgotadas, sobem como
-# ErroTransitorio): WebSocketException cobre timeout e conexao fechada
-_ERROS_QLIK = (ErroTransitorio, WebSocketException, OSError, RuntimeError, ValueError,
-               KeyError, TypeError, IndexError)
+# ErroTransitorio): WebSocketException cobre timeout e conexao fechada. Resposta
+# do motor fora do formato (ValueError/KeyError/TypeError/IndexError ao ler)
+# tambem e repetida aqui, mas sobe como RespostaInvalida: a tarefa so tenta de
+# novo uma vez (erro que se repete igual nao e passageiro).
+_ERROS_FORMATO = (ValueError, KeyError, TypeError, IndexError)
+_ERROS_QLIK = (ErroTransitorio, WebSocketException, OSError, RuntimeError, *_ERROS_FORMATO)
 
 
 def _repeticoes(celula: dict) -> int:
@@ -261,14 +264,21 @@ def _tabela(app: str, tabela: str, ano: int, mes: Optional[int] = None, prefixo:
             return
         except SoftTimeLimitExceeded:
             raise
+        except RespostaInvalida as e:
+            if not isinstance(e, PaginaDeErro):
+                raise  # formato (ex.: tabela que nao existe no app): repetir nao muda nada
+            if tentativa == 2 or enviadas:
+                raise
+            log.warning("MPPA %s: %s; tentando de novo", tabela, e)
+            comum.pausa(5 * (tentativa + 1))
         except _ERROS_QLIK as e:
             # so tenta de novo se nada saiu ainda (senao duplicaria linhas); a
             # tarefa refaz a unidade inteira quando o erro sobe
             if tentativa == 2 or enviadas:
                 if isinstance(e, ErroTransitorio):
                     raise
-                raise ErroTransitorio(
-                    f"MPPA {tabela} {ano}/{mes or '-'}: {type(e).__name__}: {e}"[:300]) from e
+                erro = RespostaInvalida if isinstance(e, _ERROS_FORMATO) else ErroTransitorio
+                raise erro(f"MPPA {tabela} {ano}/{mes or '-'}: {type(e).__name__}: {e}"[:300]) from e
             log.warning("MPPA %s: %s; tentando de novo", tabela, e)
             comum.pausa(5 * (tentativa + 1))
         finally:

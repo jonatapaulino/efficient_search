@@ -22,9 +22,12 @@ import re
 from datetime import datetime
 from typing import Iterator, Optional
 
+import httpx
+from celery.exceptions import SoftTimeLimitExceeded
+
 from app import coletores_comum as comum
 from app import config, http_client
-from app.erros import RespostaInvalida
+from app.erros import ErroTransitorio, PaginaDeErro, RespostaInvalida
 
 log = logging.getLogger(__name__)
 
@@ -268,7 +271,7 @@ def _lista(client, ano: int, mes: int) -> list[dict]:
         if _lista_vazia_legitima(pagina):
             log.info("%s: lista de servidores vazia", ctx)
             return []
-        raise RespostaInvalida(f"{ctx}: lista de servidores sem nenhuma linha e sem cara de lista (pagina de erro?)")
+        raise PaginaDeErro(f"{ctx}: lista de servidores sem nenhuma linha e sem cara de lista (pagina de erro?)")
     base = _RE_PG.search(pagina)
     prefixo = html.unescape(base.group(1)) if base else None
     conhecidas = {int(x) for x in re.findall(r"&pg=(\d+)'", pagina)} if base else set()
@@ -280,7 +283,7 @@ def _lista(client, ano: int, mes: int) -> list[dict]:
         lidas.add(pg)
         h = comum.requisicao(client, "GET", f"{SIGEP}{prefixo}{pg}", contexto=f"{ctx} (pagina {pg})").text
         if not _le(h):
-            raise RespostaInvalida(f"{ctx}: a pagina {pg} da lista de servidores veio vazia")
+            raise PaginaDeErro(f"{ctx}: a pagina {pg} da lista de servidores veio vazia")
         conhecidas |= {int(x) for x in re.findall(r"&pg=(\d+)'", h)}
     vistos, unicos = set(), []
     for r in out:  # a ultima pagina pode repetir a primeira
@@ -308,7 +311,7 @@ def _detalhe(client, link: str) -> dict:
             valores += 1
     if not valores:
         if not campos or _RE_ERRO_PAGINA.search(comum.sem_acento(_texto(h)).lower()):
-            raise RespostaInvalida(f"ALEPA folha: detalhe sem nenhum valor em R$ ({link}): pagina de erro?")
+            raise PaginaDeErro(f"ALEPA folha: detalhe sem nenhum valor em R$ ({link}): pagina de erro?")
         log.warning("ALEPA folha: detalhe %s sem nenhum valor em R$ (so o cabecalho)", link)
     return campos
 
@@ -322,28 +325,64 @@ def _slug(s: str) -> str:
     return comum.slug(s)
 
 
+# ficha que falhou na 1a passada (429/503/pagina de erro passageiros) e
+# repetida no fim, uma por vez e com pausa — antes uma ficha entre ~3.400
+# derrubava o mes inteiro, e cada nova tentativa refazia todas. Muitas falhas
+# na 1a passada = o SIGEP esta fora: sobe na hora (a tarefa tenta mais tarde).
+ALEPA_PAUSA_REPESCAGEM = 2.0
+
+
+def _max_repescagem(total: int) -> int:
+    return max(20, total // 20)
+
+
 def folha_iter(recorte: dict, siglas: Optional[list]) -> Iterator[dict]:
     if siglas and ALEPA_SIGLA not in {str(s).upper() for s in siglas}:
         return
     from concurrent.futures import ThreadPoolExecutor
 
     ano, mes = recorte["ano"], recorte["mes"]
+
+    def _linha(base: dict, det: dict) -> dict:
+        linha = {"ug_sigla": ALEPA_SIGLA, "ano": ano, "mes": mes,
+                 **{k: v for k, v in base.items() if k != "_det"}}
+        for k, v in det.items():
+            if not linha.get(k):  # a lista as vezes vem sem cargo
+                linha[k] = v
+        return linha
+
     with http_client.new_client(timeout=120) as c:
         lista = _lista(c, ano, mes)
-        with ThreadPoolExecutor(max_workers=max(1, config.ALEPA_SIGEP_CONCURRENCY)) as ex:
-            detalhes = ex.map(lambda r: _detalhe(c, r["_det"]), lista)
+
+        def _detalhe_ou_erro(r):
             try:
-                for base, det in zip(lista, detalhes):
-                    linha = {"ug_sigla": ALEPA_SIGLA, "ano": ano, "mes": mes,
-                             **{k: v for k, v in base.items() if k != "_det"}}
-                    for k, v in det.items():
-                        if not linha.get(k):  # a lista as vezes vem sem cargo
-                            linha[k] = v
-                    yield linha
+                return _detalhe(c, r["_det"]), None
+            except SoftTimeLimitExceeded:
+                raise
+            except (ErroTransitorio, httpx.HTTPError) as e:
+                return None, e
+
+        pendentes = []
+        with ThreadPoolExecutor(max_workers=max(1, config.ALEPA_SIGEP_CONCURRENCY)) as ex:
+            detalhes = ex.map(_detalhe_ou_erro, lista)
+            try:
+                for base, (det, erro) in zip(lista, detalhes):
+                    if erro is None:
+                        yield _linha(base, det)
+                        continue
+                    pendentes.append(base)
+                    if len(pendentes) > _max_repescagem(len(lista)):
+                        raise erro
             finally:
                 # erro, cancelamento ou limite de tempo da tarefa: cancela os
                 # detalhes ainda na fila (senao o pool esperaria todos terminarem)
                 detalhes.close()
+        if pendentes:
+            log.warning("ALEPA folha %d/%02d: %d ficha(s) falharam; tentando de novo uma a uma",
+                        ano, mes, len(pendentes))
+        for base in pendentes:
+            comum.pausa(ALEPA_PAUSA_REPESCAGEM)
+            yield _linha(base, _detalhe(c, base["_det"]))  # falhou de novo: sobe (o mes falha)
     log.info("ALEPA folha %d/%02d: %d servidores", ano, mes, len(lista))
 
 
@@ -373,7 +412,7 @@ def _tabela_sigep(arquivo: str) -> Iterator[dict]:
                 if not cab:
                     if comum.aviso_sem_dados(_texto(h)):
                         return
-                    raise RespostaInvalida(f"{ctx}: pagina sem o cabecalho da tabela (pagina de erro?)")
+                    raise PaginaDeErro(f"{ctx}: pagina sem o cabecalho da tabela (pagina de erro?)")
             linhas = novos = 0
             for tr in _RE_TR.findall(h):
                 tds = [_texto(x) for x in _RE_TD.findall(tr)]
@@ -394,7 +433,7 @@ def _tabela_sigep(arquivo: str) -> Iterator[dict]:
             if not linhas:
                 if pg == 0 and ultima == 0 and not _RE_ERRO_PAGINA.search(comum.sem_acento(_texto(h)).lower()):
                     return  # cabecalho da tabela presente e nenhuma linha: tabela vazia
-                raise RespostaInvalida(f"{ctx}: a pagina {pg} veio sem linhas (pagina de erro?)")
+                raise PaginaDeErro(f"{ctx}: a pagina {pg} veio sem linhas (pagina de erro?)")
             if not novos and pg > 0:
                 break  # so repetiu linhas ja lidas: fim da tabela
             pg += 1

@@ -22,7 +22,7 @@ from bs4 import BeautifulSoup
 
 from app import coletores_comum as comum
 from app import config, http_client
-from app.erros import ErroTransitorio, RespostaInvalida
+from app.erros import ErroTransitorio, PaginaDeErro, RespostaInvalida
 
 log = logging.getLogger(__name__)
 
@@ -92,9 +92,11 @@ def tjpa_folha_iter(recorte: dict, siglas: Optional[list]) -> Iterator[dict]:
             if not primeira:
                 # sem servidores: so vale com a tabela vazia ou o aviso do proprio
                 # site; outra pagina (erro com HTTP 200) nao e "sem dados"
-                if "tabelaDados" in html1 or comum.aviso_sem_dados(BeautifulSoup(html1, "html.parser").get_text(" ")):
+                soup1 = BeautifulSoup(html1, "html.parser")
+                if soup1.select_one("table.tabelaDados") is not None or comum.aviso_sem_dados(
+                        comum.texto_html(html1)):
                     continue
-                raise RespostaInvalida(
+                raise PaginaDeErro(
                     f"TJPA folha {ano}-{mes:02d} ({nome_tipo}): pagina 1 sem a tabela de servidores "
                     "e sem o aviso de 'nao disponivel'")
             paginas = max([int(p) for p in re.findall(r"pag=(\d+)", html1)] or [1])
@@ -149,12 +151,20 @@ def _get_lic(client, caminho: str) -> list:
 def tjpa_lic_periods() -> list[dict]:
     with http_client.new_client(timeout=60) as client:
         anos = _get_lic(client, "anos")
+    if not anos:
+        # o tribunal sempre tem anos de licitacoes: lista vazia (ou 'result' nulo)
+        # faria a tarefa terminar "concluida" sem coletar nada
+        raise PaginaDeErro("TJPA licitacoes/anos: a API nao listou nenhum ano")
     return [{"ano": int(a), "mes": None} for a in sorted(anos)]
 
 
-def _ano_abertura(item: dict) -> Optional[int]:
-    """Ano da data de abertura ('dd/mm/aaaa' ou ISO); vazio -> None."""
-    ym = comum.ano_mes(item.get("dataAbertura"), "TJPA licitacao dataAbertura")
+def _ano_abertura(item: dict, datas: Optional[comum.ContaDatas] = None) -> Optional[int]:
+    """Ano da data de abertura ('dd/mm/aaaa' ou ISO). Vazia ou fora do formato
+    ('A definir') -> None: so aquele item fica de fora, com aviso no log — antes
+    um item assim derrubava a unidade de todos os anos (a lista de abertas e a
+    mesma em todos)."""
+    datas = datas or comum.ContaDatas("TJPA licitacao aberta", "dataAbertura", estrito=False)
+    ym = datas.mes(item)
     return ym[0] if ym else None
 
 
@@ -165,7 +175,9 @@ def tjpa_lic_iter(recorte: dict, siglas: Optional[list]) -> Iterator[dict]:
     with http_client.new_client(timeout=90) as client:
         itens = [("Encerrada", i) for i in _get_lic(client, f"fechadas/{ano}")]
         # abertas podem ser de qualquer ano: entram no ano da data de abertura
-        itens += [("Aberta", i) for i in _get_lic(client, "abertas") if _ano_abertura(i) == ano]
+        datas = comum.ContaDatas("TJPA licitacoes abertas", "dataAbertura", estrito=False)
+        itens += [("Aberta", i) for i in _get_lic(client, "abertas") if _ano_abertura(i, datas) == ano]
+        datas.confere()
     vistos = set()
     for situacao, it in itens:
         if it.get("id") in vistos:
@@ -229,7 +241,7 @@ def _token_publico(client) -> str:
     h = comum.requisicao(client, "GET", TJPA_EMP_PAGINA, contexto="TJPA pagina de empenhos").text
     m = re.search(r'user-token="([^"]+)"', h)
     if not m:
-        raise RespostaInvalida("TJPA: token publico nao encontrado na pagina de consulta")
+        raise PaginaDeErro("TJPA: token publico nao encontrado na pagina de consulta")
     return m.group(1)
 
 
@@ -266,7 +278,7 @@ def tjpa_emp_iter(recorte: dict, siglas: Optional[list]) -> Iterator[dict]:
         if not isinstance(j, dict):
             raise RespostaInvalida(f"{ctx}: resposta GraphQL fora do formato")
         if j.get("errors"):
-            raise RespostaInvalida(f"TJPA empenhos: {j['errors']}"[:500])
+            raise PaginaDeErro(f"TJPA empenhos: {j['errors']}"[:500])
         dados = j.get("data")
         busca = dados.get("buscaEmpenhoCredor") if isinstance(dados, dict) else None
         if not isinstance(busca, dict):

@@ -9,7 +9,7 @@ from celery.exceptions import SoftTimeLimitExceeded
 
 from app import alepa, config, datasets, despesas, folha, http_client, mppa, sigplan, spa_js, tcm, tjpa, transparencia
 from app import coletores_comum as comum
-from app.erros import ErroTransitorio, RespostaInvalida
+from app.erros import ErroTransitorio, PaginaDeErro, RespostaInvalida
 
 comum._dormir = lambda s: None  # sem esperas entre tentativas
 config.FOLHA_PAGE_DELAY_SECONDS = 0
@@ -149,7 +149,51 @@ check(isinstance(e, RespostaInvalida) and "repetiu a anterior" in str(e),
       f"paginacao: pagina repetida antes do total informado -> RespostaInvalida: {e!r}")
 
 e = erro_de(lambda: le(lambda req: js({"data": []}), exige_linhas=True))
-check(isinstance(e, RespostaInvalida), "paginacao: exige_linhas e 1a pagina vazia -> RespostaInvalida")
+check(isinstance(e, PaginaDeErro), "paginacao: exige_linhas e 1a pagina vazia -> PaginaDeErro")
+
+rows = le(pagina_por_numero({1: {"data": [1, 2, 3]}, 2: {"data": [4, 5, 6]}, 3: {"data": [7]}},
+                            padrao={"data": [1, 2, 3]}))
+check(rows == [1, 2, 3, 4, 5, 6, 7] and len(PEDIDOS) == 4,
+      f"paginacao: API que volta a 1a pagina depois do fim -> fim (antes: falha 'repetiu a 1a'): {rows}")
+rows = le(pagina_por_numero({1: {"data": [1, 2, 3]}, 2: {"data": [4]}}, padrao=httpx.Response(400)))
+check(rows == [1, 2, 3, 4], f"paginacao: 4xx logo depois de uma pagina curta = fim da lista: {rows}")
+e = erro_de(lambda: le(pagina_por_numero({1: {"data": [1, 2, 3]}}, padrao=httpx.Response(400))))
+check(isinstance(e, httpx.HTTPStatusError), f"paginacao: 4xx depois de pagina CHEIA continua erro: {e!r}")
+rows = le(pagina_por_numero({1: {"data": [1, 2, 3], "qtdRegistros": 3}, 2: {"data": [4, 5, 6], "qtdRegistros": 3}}),
+          chave_tamanho="qtdRegistros")
+check(rows == [1, 2, 3, 4, 5, 6],
+      f"paginacao: 'qtdRegistros' que so ecoa o tamanho pedido nao vira total (antes: parava na 1a pagina): {rows}")
+
+limpa()
+c = cliente(lambda req: httpx.Response(200, text="<html>Bad Gateway</html>"))
+e = erro_de(lambda: comum.json_de(c.get("https://api.teste/x"), "x"))
+check(isinstance(e, PaginaDeErro), f"json_de: HTML no lugar do JSON -> PaginaDeErro (todas as tentativas): {e!r}")
+check(isinstance(erro_de(lambda: comum.lista_json({"status": 500, "error": "x"}, "data", "x")), PaginaDeErro)
+      and type(erro_de(lambda: comum.lista_json({"itens": []}, "data", "x"))) is RespostaInvalida,
+      "lista_json: envelope de erro -> PaginaDeErro; outro formato -> RespostaInvalida (uma tentativa so)")
+n = []
+
+
+def _formato():
+    n.append(1)
+    raise RespostaInvalida("x")
+
+
+def _pagina_erro():
+    n.append(1)
+    raise PaginaDeErro("x")
+
+
+e = erro_de(lambda: comum.tentar(_formato, tentativas=3))
+check(type(e) is RespostaInvalida and len(n) == 1, f"tentar: formato fora do esperado nao e repetido na hora ({len(n)}x)")
+n.clear()
+e = erro_de(lambda: comum.tentar(_pagina_erro, tentativas=3))
+check(isinstance(e, PaginaDeErro) and len(n) == 3, f"tentar: pagina de erro e repetida ({len(n)}x)")
+check(comum.aviso_sem_dados(comum.texto_html("<p>A pesquisa não retornou resultados.</p>"))
+      and comum.aviso_sem_dados("Nenhuma despesa encontrada") and comum.aviso_sem_dados("Não foram localizados registros")
+      and not comum.aviso_sem_dados(comum.texto_html(
+          "<script>var t={sEmptyTable:'Nenhum registro encontrado'}</script><body>Erro ao consultar</body>")),
+      "frases de 'sem dados': mais avisos reconhecidos; texto de <script> (DataTables) nao conta")
 
 rows = le(lambda req: httpx.Response(204))
 check(rows == [], "paginacao: 204 na 1a pagina = vazio legitimo")
@@ -167,8 +211,9 @@ res = {k: comum.numero(k) for k in casos}
 check(res == casos, f"numero (formato detectado): {res}")
 check(comum.numero("1.641", decimal=",") == 1641.0 and comum.numero("19.380,10", decimal=",") == 19380.1
       and comum.numero("R$ 0,50", decimal=",") == 0.5, "numero pt-BR estrito ('1.641' -> 1641)")
-check(tcm._num("1.641") == 1641.0 and tcm._num("9,328.00") == 9328.0 and tcm._num("1.641,70") == 1641.7
-      and tcm._num(" texto ") == "texto", "TCM _num: '1.641' -> 1641 (antes: 1.641)")
+check(tcm._num("1.641,70") == 1641.7 and tcm._num("9,328.00") == 9328.0 and tcm._num("1.500") == 1.5
+      and tcm._num(" texto ") == "texto",
+      "TCM _num: decimal = ultimo separador; '1.500' continua 1.5 (como nos arquivos ja coletados)")
 check(comum.ano_mes("2025-01-31T00:00:00") == (2025, 1) and comum.ano_mes("31/01/2025") == (2025, 1)
       and comum.ano_mes("2025-01-31T00:00:00.000-03:00") == (2025, 1) and comum.ano_mes("") is None,
       "ano_mes: ISO e dd/mm/aaaa")
@@ -181,13 +226,24 @@ check([(p["ano"], p["mes"]) for p in m] == [(2024, 11), (2024, 12), (2024, 13), 
 check(comum.chave_mes(2025, 13) == (2025, 12), "chave_mes: 13 conta como dezembro")
 
 # ======================================================= datasets: datas e filtros
-check(datasets._month_key({"d": "2025-02-10T00:00:00"}, "d") == (2025, 2), "_month_key: ISO aceito (antes: linha descartada)")
-check(datasets._month_key({"d": "10/02/2025"}, "d") == (2025, 2), "_month_key: dd/mm/aaaa")
-check(datasets._month_key({"d": None}, "d") is None, "_month_key: data nula -> None")
-check(isinstance(erro_de(lambda: datasets._month_key({"d": "fev/2025"}, "d")), RespostaInvalida),
-      "_month_key: formato desconhecido -> RespostaInvalida")
-check(isinstance(erro_de(lambda: datasets._month_key({"outro": "10/02/2025"}, "d")), RespostaInvalida),
-      "_month_key: campo ausente (API mudou) -> RespostaInvalida")
+cd = comum.ContaDatas("teste", "d")
+check(cd.mes({"d": "2025-02-10T00:00:00"}) == (2025, 2) and cd.mes({"d": "10/02/2025"}) == (2025, 2)
+      and cd.mes({"d": None}) is None and cd.mes({"outro": 1}) is None and cd.mes({"d": "31/12/9999"}) is None
+      and cd.mes({"d": "00/00/0000"}) is None and (cd.lidas, cd.sem_data, cd.invalidas) == (6, 2, 2),
+      "ContaDatas: ISO e dd/mm/aaaa; data nula, campo ausente e data absurda ficam fora (contadas)")
+check(erro_de(cd.confere) is None, "ContaDatas: algumas linhas fora de qualquer periodo -> so aviso, nao derruba")
+cd = comum.ContaDatas("teste", "d")
+for v in ("fev/2025", "mar/2025", "10/02/2025"):
+    cd.mes({"d": v})
+check(isinstance(erro_de(cd.confere), RespostaInvalida),
+      "ContaDatas: maioria em formato desconhecido -> RespostaInvalida (a API mudou o formato)")
+cd = comum.ContaDatas("teste", "d")
+for v in (None, "", "31/12/9999"):
+    cd.mes({"d": v})
+check(isinstance(erro_de(cd.confere), RespostaInvalida), "ContaDatas: nenhuma linha com data valida -> RespostaInvalida")
+cd = comum.ContaDatas("teste", "d", estrito=False)
+cd.mes({"d": "A definir"})
+check(erro_de(cd.confere) is None, "ContaDatas nao estrito (lista pequena): data estranha so gera aviso")
 
 
 def transf_rec(linhas):
@@ -208,6 +264,17 @@ limpa()
 rotas(transf_rec([{"dt_despesa": None}, {"dt_despesa": ""}]))
 e = erro_de(lambda: list(datasets.transf_rec_iter({"ano": 2025, "mes": 1}, None)))
 check(isinstance(e, RespostaInvalida), f"transf_rec: nenhuma linha com data -> RespostaInvalida (nao 'sem dados'): {e!r}")
+limpa()
+rotas(transf_rec([{"dt_despesa": "15/01/2025", "orgao": "A"}, {"dt_despesa": "15/01/2205", "orgao": "B"},
+                  {"dt_despesa": "10/01/2025", "orgao": "C"}, {"orgao": "D"}]))
+e = erro_de(lambda: PEDIDOS.append(list(datasets.transf_rec_iter({"ano": 2025, "mes": 1}, None))))
+check(e is None and [r["orgao"] for r in PEDIDOS[-1]] == ["A", "C"],
+      f"transf_rec: UMA linha com data absurda (ou sem o campo) fica fora — o ano nao falha mais inteiro: {e!r}")
+limpa()
+rotas(transf_rec([{"dt_despesa": "jan/2025"}, {"dt_despesa": "fev/2025"}, {"dt_despesa": "15/01/2025"}]))
+e = erro_de(lambda: list(datasets.transf_rec_iter({"ano": 2025, "mes": 1}, None)))
+check(isinstance(e, RespostaInvalida) and "formato" in str(e),
+      f"transf_rec: maioria das datas em formato novo -> RespostaInvalida: {e!r}")
 
 limpa()
 rotas(lambda req: js({"message": "erro interno"}))
@@ -233,7 +300,18 @@ try:
     limpa()
     rotas(diarias({1: ["15/01/2025", "15/03/2025"], 2: ["15/12/2024", "15/11/2024"], 3: ["15/10/2024", "15/09/2024"]}))
     rows = list(datasets.diarias_iter(recorte, None))
-    check(len(rows) == 1 and len(PEDIDOS) == 4, f"diarias: fora de ordem -> varre todas as paginas ({len(PEDIDOS)} pedidos)")
+    check(len(rows) == 1 and len(PEDIDOS) == 2,
+          f"diarias: uma inversao de ordem nao obriga a ler tudo (antes: todas as paginas) ({len(PEDIDOS)} pedidos)")
+    limpa()
+    rotas(diarias({1: ["15/10/2024", "15/11/2024"], 2: ["15/12/2024", "15/01/2025"], 3: ["15/02/2025", "15/03/2025"],
+                   4: ["15/04/2025"]}))
+    rows = list(datasets.diarias_iter(recorte, None))
+    check(len(rows) == 2 and len(PEDIDOS) == 5,
+          f"diarias: ordem crescente (antigas primeiro) -> nao para antes do recorte ({len(rows)} linhas, {len(PEDIDOS)} pedidos)")
+    limpa()
+    rotas(diarias({1: ["15/03/2025", "31/12/9999"], 2: ["10/02/2025", "15/01/2025"], 3: ["15/12/2024", "15/11/2024"]}))
+    e = erro_de(lambda: PEDIDOS.append(list(datasets.diarias_iter(recorte, None))))
+    check(e is None and len(PEDIDOS[-1]) == 2, f"diarias: data absurda numa linha fica fora, sem derrubar o recorte: {e!r}")
 finally:
     datasets.PAGE_SIZE, datasets._DIARIAS_PAGINAS_ANTIGAS = pag_orig, antigas_orig
 
@@ -346,12 +424,29 @@ check(len(falhas_itens) == 2 and any("sem sequencialDocumento" in f for f in fal
 check(datasets.nome_anexo(5, "RELATORIO.PDF") == "5-RELATORIO.pdf" and datasets.nome_anexo(6, "") == "6-arquivo",
       "PNCP anexos: extensao conhecida em minusculas; titulo vazio")
 
+def pncp_status(lista_ctr, status):
+    def h(req):
+        if "/contratos" in req.url.path:
+            return js({"data": lista_ctr, "totalPaginas": 1, "totalRegistros": len(lista_ctr)})
+        if req.url.path.endswith("/arquivos"):
+            return httpx.Response(status)
+        return httpx.Response(404)
+    return h
+
+
 limpa()
-rotas(pncp([ctr(100 + i) for i in range(7)], {}))
+rotas(pncp_status([ctr(100 + i) for i in range(7)], 503))
 itens = list(datasets.pncp_contratos_docs({"ano": 2025}, ["SEDUC"]))
 pedidos_anexos = [p for p in PEDIDOS if p.url.path.endswith("/arquivos")]
 check(len(itens) == 7 and all("falha" in i for i in itens) and len(pedidos_anexos) == 5 * 2,
-      f"PNCP anexos: pncp-api fora do ar -> depois de 5 falhas seguidas nao insiste ({len(pedidos_anexos)} pedidos)")
+      f"PNCP anexos: pncp-api fora do ar (503) -> depois de 5 falhas seguidas nao insiste ({len(pedidos_anexos)} pedidos)")
+limpa()
+rotas(pncp_status([ctr(100 + i) for i in range(7)], 500))
+itens = list(datasets.pncp_contratos_docs({"ano": 2025}, ["SEDUC"]))
+pedidos_anexos = [p for p in PEDIDOS if p.url.path.endswith("/arquivos")]
+check(len(itens) == 7 and all("falha" in i for i in itens) and len(pedidos_anexos) == 7 * 2,
+      f"PNCP anexos: erro 500 de cada compra nao dispara o disjuntor — as seguintes continuam consultadas "
+      f"({len(pedidos_anexos)} pedidos)")
 
 limpa()
 rotas(pncp([ctr(31)], ARQUIVOS))
@@ -592,7 +687,19 @@ try:
     limpa()
     rotas(sigep({0: pag_lista([1, 2, 3])}, {"2": "<html>erro</html>"}))
     check(isinstance(erro_de(lambda: list(alepa.folha_iter({"ano": 2025, "mes": 1}, None))), RespostaInvalida),
-          "ALEPA folha: um detalhe invalido derruba o mes (nao sai servidor sem remuneracao)")
+          "ALEPA folha: detalhe que continua invalido na 2a passada derruba o mes (nao sai servidor sem remuneracao)")
+    limpa()
+    base_h, vez = sigep({0: pag_lista([1, 2, 3])}), []
+
+    def instavel(req):
+        if "detalhecc" in str(req.url) and req.url.params["mat"] == "2" and not vez:
+            vez.append(1)
+            return httpx.Response(200, text="<html>erro</html>")
+        return base_h(req)
+    rotas(instavel)
+    e = erro_de(lambda: PEDIDOS.append(list(alepa.folha_iter({"ano": 2025, "mes": 1}, None))))
+    check(e is None and sorted(r["matricula"] for r in PEDIDOS[-1]) == ["1", "2", "3"],
+          f"ALEPA folha: ficha que falhou uma vez e repetida no fim — o mes fecha com todos: {e!r}")
 finally:
     config.ALEPA_SIGEP_CONCURRENCY = conc_orig
 
@@ -707,6 +814,13 @@ check(isinstance(erro_de(lambda: tjpa._get_lic(cliente(lambda req: js({"erro": "
       "TJPA licitacoes: JSON sem a lista -> RespostaInvalida (antes: percorria o objeto de erro)")
 check(tjpa._ano_abertura({"dataAbertura": "15/03/2025"}) == 2025 and tjpa._ano_abertura({"dataAbertura": "2025-03-15T10:00:00"}) == 2025
       and tjpa._ano_abertura({}) is None, "TJPA licitacoes abertas: ano da abertura em dd/mm/aaaa ou ISO")
+check(erro_de(lambda: tjpa._ano_abertura({"dataAbertura": "A definir"})) is None
+      and tjpa._ano_abertura({"dataAbertura": "A definir"}) is None,
+      "TJPA licitacoes abertas: data 'A definir' deixa so o item de fora (antes: todos os anos falhavam)")
+limpa()
+rotas(lambda req: js({"result": None}))
+e = erro_de(tjpa.tjpa_lic_periods)
+check(isinstance(e, PaginaDeErro), f"TJPA licitacoes: /anos sem nenhum ano -> falha (antes: tarefa 'concluida' vazia): {e!r}")
 
 
 def tjpa_emp(resposta_api, pagina='<div user-token="TOK"></div>'):
