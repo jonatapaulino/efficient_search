@@ -17,23 +17,28 @@ const fmtBytes = (n) => {
 };
 const ROTULOS = { RUNNING: "Em andamento", COMPLETED: "Concluído", FAILED: "Falhou", CANCELLED: "Cancelado", SUCCESS: "Sucesso", PENDING: "Pendente", SEM_DADOS: "Sem dados", DESCARTADO: "Descartado" };
 const badge = (st) => `<span class="badge ${esc(st)}">${esc(ROTULOS[st] || st)}</span>`;
+// icone do conjunto embutido no index.html (<svg class="sprite">): ico("check"), ico("lixo")...
+const ico = (nome) => `<svg class="i" aria-hidden="true"><use href="#i-${nome}"/></svg>`;
 // vazio: terminou, mas nao baixou nada -> vermelha (verde so quando entrou arquivo)
 // Resultado em numeros, sempre visivel: quantos entraram, quantos falharam, quantos faltam
 const chips = (baixados, falhas, semDados, total, jaExistiam = 0) => {
   if (baixados == null) return "";
   const feitos = baixados + falhas + (semDados || 0);
   const faltam = Math.max(0, (total || 0) - feitos);
-  const c = (cls, txt) => `<span class="chip ${cls}">${txt}</span>`;
+  const c = (cls, icone, txt) => `<span class="chip ${cls}">${icone ? ico(icone) : ""}${txt}</span>`;
   return `<div class="chips">` +
-    c(baixados ? "ok" : "zero", `✓ ${num(baixados)} baixado(s)`) +
-    c(falhas ? "ruim" : "zero", `✗ ${num(falhas)} falha(s)`) +
-    (semDados ? c("aviso", `∅ ${num(semDados)} sem dados`) : "") +
-    (jaExistiam ? c("aviso", `↺ ${num(jaExistiam)} já existiam (não baixou de novo)`) : "") +
-    (faltam ? c("neutro", `… ${num(faltam)} ainda na fila`) : "") +
-    c("neutro", `${num(total || 0)} encontrado(s)`) + `</div>`;
+    c(baixados ? "ok" : "zero", "check", `${num(baixados)} baixado(s)`) +
+    c(falhas ? "ruim" : "zero", "x", `${num(falhas)} falha(s)`) +
+    (semDados ? c("aviso", "vazio", `${num(semDados)} sem dados`) : "") +
+    (jaExistiam ? c("aviso", "volta", `${num(jaExistiam)} já existiam (não baixou de novo)`) : "") +
+    (faltam ? c("neutro", "ampulheta", `${num(faltam)} ainda na fila`) : "") +
+    c("neutro", "", `${num(total || 0)} encontrado(s)`) + `</div>`;
 };
-const barra = (pct, feito, vazio = false) =>
-  `<div class="barra-linha"><div class="bar"><div class="bar-fill${vazio ? " none" : feito ? " done" : ""}" style="width:${pct}%"></div></div><span class="bar-pct">${pct}%</span></div>`;
+// a barra anda por transform (CSS le --p, de 0 a 1), nao por largura
+const fracao = (pct) => Math.max(0, Math.min(100, Number(pct) || 0)) / 100;
+// andando = tarefa em andamento (reflexo correndo); sem isso e sem "feito", a barra fica parada onde estava
+const barra = (pct, feito, vazio = false, andando = false) =>
+  `<div class="barra-linha"><div class="bar"><div class="bar-fill${vazio ? " none" : feito ? " done" : andando ? " andando" : " parada"}" style="--p:${fracao(pct)}"></div></div><span class="bar-pct">${pct}%</span></div>`;
 
 async function api(path, opts) {
   const r = await fetch(API + path, opts);
@@ -52,23 +57,83 @@ function toast(msg, err = false) {
   el.className = "toast" + (err ? " error" : "");
   el.textContent = msg;
   $("toast").appendChild(el);
-  setTimeout(() => el.remove(), 5000);
+  // sai com uma animacao curta (classe .saindo) e so entao e removido; clicar dispensa na hora
+  let fechado = false;
+  const fecha = () => {
+    if (fechado) return;
+    fechado = true;
+    el.classList.add("saindo");
+    setTimeout(() => el.remove(), 300);
+  };
+  el.addEventListener("click", fecha);
+  setTimeout(fecha, 4700);
 }
+
+// ---------- Janelas de confirmar e de perguntar ----------
+// No lugar de confirm() e prompt() do navegador: mesma pergunta, com a cara do painel.
+// confirmar({...}) -> Promise<true|false>; perguntar({...}) -> Promise<texto digitado | null se cancelou>.
+// Opcoes: titulo, texto (aceita quebras de linha), sim, nao, perigo (acao que apaga ou interrompe), valor.
+function abreJanela(o, comCampo) {
+  const d = $("dlg");
+  if (typeof d.showModal !== "function") {
+    // navegador sem <dialog>: cai nas janelas nativas
+    const msg = o.titulo + (o.texto ? "\n\n" + o.texto : "");
+    return Promise.resolve(comCampo ? prompt(msg, o.valor ?? "") : confirm(msg));
+  }
+  if (d.open) return Promise.resolve(comCampo ? null : false); // ja ha uma pergunta na tela
+  $("dlg-titulo").textContent = o.titulo;
+  $("dlg-texto").textContent = o.texto || "";
+  $("dlg-campo").hidden = !comCampo;
+  $("dlg-valor").value = comCampo ? (o.valor ?? "") : "";
+  $("dlg-nao").textContent = o.nao || "Cancelar";
+  $("dlg-sim").textContent = o.sim || (comCampo ? "Salvar" : "Confirmar");
+  $("dlg-sim").className = o.perigo ? "perigo-cheio" : "primary";
+  $("dlg-ico").setAttribute("href", o.perigo ? "#i-alerta" : comCampo ? "#i-lapis" : "#i-info");
+  d.classList.toggle("perigo", !!o.perigo);
+  d.returnValue = "";
+  return new Promise((resolve) => {
+    d.addEventListener("close", () => {
+      const sim = d.returnValue === "sim";
+      resolve(comCampo ? (sim ? $("dlg-valor").value : null) : sim);
+    }, { once: true });
+    d.showModal();
+    // pergunta: cursor no campo; acao perigosa: foco em "cancelar" (Enter nao apaga nada sem querer)
+    if (comCampo) { $("dlg-valor").focus(); $("dlg-valor").select(); }
+    else (o.perigo ? $("dlg-nao") : $("dlg-sim")).focus();
+  });
+}
+const confirmar = (o) => abreJanela(o, false);
+const perguntar = (o) => abreJanela(o, true);
+// a mesma pergunta nos dois lugares em que da para cancelar uma tarefa. Os botoes dizem o que
+// fazem ("Cancelar tarefa" / "Voltar"): um "Cancelar" solto ficaria ambiguo nesta janela.
+const confirmaCancelar = () => confirmar({
+  titulo: "Cancelar esta tarefa?", texto: "O que já foi baixado é mantido.",
+  sim: "Cancelar tarefa", nao: "Voltar", perigo: true,
+});
+$("dlg-nao").addEventListener("click", () => $("dlg").close("nao"));
+// clique fora da janela (no fundo desfocado) cancela
+$("dlg").addEventListener("mousedown", (e) => { if (e.target === $("dlg")) $("dlg").close("nao"); });
 
 // ---------- Tema (automático / claro / escuro) ----------
 
 (function iniciaTema() {
-  const sel = $("tema");
+  const grupo = $("tema");
+  const marcado = () => (grupo.querySelector("input:checked") || {}).value || "auto";
   let escolha = "auto";
   try { escolha = localStorage.getItem("tema") || "auto"; } catch (e) {}
-  sel.value = escolha;
-  sel.addEventListener("change", () => {
-    try { localStorage.setItem("tema", sel.value); } catch (e) {}
-    aplicarTema(sel.value);
+  const opcao = [...grupo.querySelectorAll("input")].find((i) => i.value === escolha);
+  if (opcao) opcao.checked = true;
+  grupo.addEventListener("change", () => {
+    const novo = marcado();
+    try { localStorage.setItem("tema", novo); } catch (e) {}
+    // onde o navegador sabe, a troca funde a pagina inteira; senao, troca direto
+    const semMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (document.startViewTransition && !semMovimento) document.startViewTransition(() => aplicarTema(novo));
+    else aplicarTema(novo);
   });
   // no modo automático, acompanha a mudança do sistema operacional
   window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => {
-    if (sel.value === "auto") aplicarTema("auto");
+    if (marcado() === "auto") aplicarTema("auto");
   });
 })();
 
@@ -99,6 +164,8 @@ async function loadOverview() {
     const titulo = $("agora-titulo");
     titulo.classList.remove("ok");
     $("agora-barra").hidden = true;
+    // .rodando acende o icone do cartao (ver style.css)
+    $("card-agora").classList.toggle("rodando", ag.length > 0);
     if (ag.length) {
       const a = ag.find((x) => x.nome === f.atual) || ag[0];
       titulo.textContent = a.nome + (ag.length > 1 ? `  (+${ag.length - 1} tarefa${ag.length > 2 ? "s" : ""})` : "");
@@ -107,14 +174,14 @@ async function loadOverview() {
         : "em andamento — parte única grande (pode levar um tempo sem a barra andar)";
       if (a.total > 1) {
         $("agora-barra").hidden = false;
-        $("agora-barra-fill").style.width = (a.percentual ?? 0) + "%";
+        $("agora-barra-fill").style.setProperty("--p", fracao(a.percentual));
       }
     } else if (f.aguardando) {
       titulo.textContent = "Iniciando a próxima coleta da fila…";
       $("agora-detalhe").textContent = "começa em até 1 minuto";
     } else {
-      titulo.textContent = "✅ Nada rodando — tudo concluído";
-      titulo.classList.add("ok");
+      titulo.textContent = "Nada rodando — tudo concluído";
+      titulo.classList.add("ok"); // o CSS poe o visto na frente
       $("agora-detalhe").textContent = "pode pedir uma nova coleta";
     }
 
@@ -126,7 +193,7 @@ async function loadOverview() {
       $("fila-resumo").textContent = `${f.posicao_atual}ª de ${f.total}`;
       $("fila-detalhe").textContent = `${f.terminadas} concluída(s) · ${f.aguardando} esperando` + (f.falharam ? ` · ${f.falharam} com falha` : "");
     } else {
-      $("fila-resumo").textContent = f.aguardando ? `${f.aguardando} esperando` : `${f.terminadas} de ${f.total} ✓`;
+      $("fila-resumo").textContent = f.aguardando ? `${f.aguardando} esperando` : `${f.terminadas} de ${f.total}`;
       $("fila-detalhe").textContent = f.aguardando ? "" : "fila terminada" + (f.falharam ? ` · ${f.falharam} com falha` : "");
     }
 
@@ -141,6 +208,7 @@ async function loadOverview() {
     const naFila = r.falhas.na_fila_de_erros;
     $("falhas-detalhe").textContent = naFila > 0 ? `${num(naFila)} esperando nova tentativa` : "";
     $("btn-falhas").hidden = !(r.falhas.total > 0 || naFila > 0);
+    $("card-falhas").classList.toggle("tem-falha", r.falhas.total > 0); // o cartao muda de tom
     if (Date.now() - versaoVistaEm > 10 * 60 * 1000) verificaVersao(r.versao);
 
     // detalhes tecnicos
@@ -154,7 +222,29 @@ async function loadOverview() {
     $("api-status").textContent = "API desconectada";
     $("api-status").className = "pill off";
   }
+  // primeira resposta (ou falha) chegou: saem os blocos de "carregando" dos cartoes
+  document.body.classList.add("pronto");
 }
+
+// ---------- Efeitos dos cartoes ----------
+// luz que acompanha o ponteiro (o CSS le --mx e --my no cartao)
+$("overview-cards").addEventListener("pointermove", (e) => {
+  const c = e.target.closest(".card");
+  if (!c) return;
+  const r = c.getBoundingClientRect();
+  c.style.setProperty("--mx", `${Math.round(e.clientX - r.left)}px`);
+  c.style.setProperty("--my", `${Math.round(e.clientY - r.top)}px`);
+});
+// numero que muda numa recarga da um pulinho (nao na primeira carga, quando sai do traco inicial)
+new MutationObserver((mudancas) => mudancas.forEach((m) => {
+  const el = m.target;
+  if (!el.classList || !el.classList.contains("card-value")) return;
+  const antes = [...m.removedNodes].map((n) => n.textContent).join("");
+  if (antes === "–" || antes === el.textContent) return;
+  el.classList.remove("mudou");
+  void el.offsetWidth; // reinicia a animacao
+  el.classList.add("mudou");
+})).observe($("overview-cards"), { childList: true, subtree: true });
 
 // ---------- Versao: avisa quando ha uma nova publicada ----------
 let versaoVistaEm = 0;
@@ -190,9 +280,9 @@ function fatia(chave, itens, porPag, ancora, redesenha) {
   }
   el._redesenha = redesenha;
   el.hidden = itens.length <= porPag;
-  el.innerHTML = `<button class="mini" data-d="-1" ${st.p === 0 ? "disabled" : ""}>‹ anterior</button>` +
+  el.innerHTML = `<button type="button" class="mini" data-d="-1" ${st.p === 0 ? "disabled" : ""}>${ico("seta-esq")}anterior</button>` +
     `<span>${st.p * porPag + 1}–${Math.min(itens.length, (st.p + 1) * porPag)} de ${itens.length}</span>` +
-    `<button class="mini" data-d="1" ${st.p >= n - 1 ? "disabled" : ""}>próximo ›</button>`;
+    `<button type="button" class="mini" data-d="1" ${st.p >= n - 1 ? "disabled" : ""}>próximo${ico("seta-dir")}</button>`;
   return itens.slice(st.p * porPag, (st.p + 1) * porPag);
 }
 
@@ -209,25 +299,25 @@ async function loadFalhas() {
 function desenhaFalhas() {
   const f = falhasDados;
   $("falhas-resumo").textContent = !f.total
-    ? "Nenhuma falha. ✅"
+    ? "Nenhuma falha."
     : `${num(f.total)} falha(s): ${num(f.refaziveis)} podem dar certo tentando de novo · ${num(f.permanentes)} são link quebrado ou não-PDF (não adianta tentar).`;
   $("falhas-refazer").disabled = !f.refaziveis && !(f.fila_erros > 0);
   const linhaPaginas = f.fila_erros > 0
     ? `<tr><td class="nowrap"><b>Portais</b></td><td>Páginas de portal que não responderam (esgotaram as tentativas automáticas)</td>` +
-      `<td class="c" style="text-align:right">${num(f.fila_erros)}</td><td></td>` +
-      `<td class="nowrap"><button class="mini" data-acao="paginas-refazer">tentar de novo</button> ` +
-      `<button class="mini" data-acao="paginas-descartar">descartar</button></td></tr>`
+      `<td class="num">${num(f.fila_erros)}</td><td></td>` +
+      `<td class="nowrap"><button type="button" class="mini" data-acao="paginas-refazer">tentar de novo</button> ` +
+      `<button type="button" class="mini perigo" data-acao="paginas-descartar">descartar</button></td></tr>`
     : "";
   $("falhas-descartar-perm").disabled = !f.permanentes;
-  $("falhas-tbody").innerHTML = f.grupos.length ? fatia("falhas", f.grupos, 10, $("falhas-tbody").closest("table"), desenhaFalhas).map((g) => {
+  $("falhas-tbody").innerHTML = f.grupos.length ? fatia("falhas", f.grupos, 10, $("falhas-tbody").closest(".tabela-rolavel"), desenhaFalhas).map((g) => {
     const ex = g.exemplos[0];
     const dados = `data-fonte="${esc(g.fonte)}" data-motivo="${esc(g.motivo)}" data-perm="${g.permanente}"`;
     return `<tr><td class="nowrap"><b>${esc(g.fonte_nome)}</b></td>` +
       `<td>${esc(g.motivo_texto)}${g.permanente ? ' <span class="tag-perm">(não adianta tentar)</span>' : ""}</td>` +
-      `<td class="c" style="text-align:right">${num(g.quantidade)}</td>` +
+      `<td class="num">${num(g.quantidade)}</td>` +
       `<td class="url" title="${esc(ex ? ex.url : "")}">${ex ? esc(ex.url) : ""}</td>` +
-      `<td class="nowrap"><button class="mini" data-acao="refazer" ${dados}>tentar de novo</button> ` +
-      `<button class="mini" data-acao="descartar" ${dados}>descartar</button></td></tr>`;
+      `<td class="nowrap"><button type="button" class="mini" data-acao="refazer" ${dados}>tentar de novo</button> ` +
+      `<button type="button" class="mini perigo" data-acao="descartar" ${dados}>descartar</button></td></tr>`;
   }).join("") + linhaPaginas : (linhaPaginas || '<tr><td colspan="5" class="empty">sem falhas</td></tr>');
 }
 
@@ -249,7 +339,11 @@ async function refazerFalhas(corpo, descricao) {
 }
 
 async function descartarFalhas(corpo, pergunta) {
-  if (!confirm(pergunta + "\n\nElas saem da lista e o sistema não tenta mais. (O registro fica guardado para o sistema não baixar o mesmo link quebrado de novo.)")) return;
+  if (!(await confirmar({
+    titulo: pergunta,
+    texto: "Elas saem da lista e o sistema não tenta mais. (O registro fica guardado para o sistema não baixar o mesmo link quebrado de novo.)",
+    sim: "Descartar", perigo: true,
+  }))) return;
   try {
     const r = await postJson("/falhas/descartar", corpo);
     toast(`${r.descartadas} falha(s) descartada(s)`);
@@ -262,12 +356,16 @@ $("falhas-fechar").addEventListener("click", () => { $("falhas-box").hidden = tr
 $("falhas-refazer").addEventListener("click", () => refazerFalhas({}, "falha(s)"));
 $("falhas-descartar-perm").addEventListener("click", () =>
   descartarFalhas({ so_permanentes: true }, "Descartar todos os links quebrados e arquivos que não são PDF?"));
-$("falhas-tbody").addEventListener("click", (e) => {
+$("falhas-tbody").addEventListener("click", async (e) => {
   const b = e.target.closest("button[data-acao]");
   if (!b) return;
   if (b.dataset.acao === "paginas-refazer") return refazerFalhas({ fonte: "__nenhuma__" }, "item(ns)");
   if (b.dataset.acao === "paginas-descartar") {
-    if (!confirm("Descartar as páginas de portal que não responderam?\n\nO sistema para de tentá-las agora; elas voltam a ser visitadas na próxima varredura do portal.")) return;
+    if (!(await confirmar({
+      titulo: "Descartar as páginas de portal que não responderam?",
+      texto: "O sistema para de tentá-las agora; elas voltam a ser visitadas na próxima varredura do portal.",
+      sim: "Descartar", perigo: true,
+    }))) return;
     postJson("/falhas/descartar-paginas").then((r) => { toast(`${r.descartadas} página(s) descartada(s)`); loadFalhas(); loadOverview(); })
       .catch((err) => toast(err.message, true));
     return;
@@ -302,8 +400,10 @@ function desenhaSecretarias() {
         )
         .join("")
     : '<span class="empty">nenhuma cadastrada</span>';
+  // botao so com o lapis: o nome vai em title e aria-label
+  const lapis = (dados, nome) => ` <button type="button" class="mini icone" ${dados} title="${nome}" aria-label="${nome}">${ico("lapis")}</button>`;
   $("secs-tbody").innerHTML = secretariasCache.length
-    ? fatia("secs", secretariasCache, 12, $("secs-tbody").closest("table"), desenhaSecretarias)
+    ? fatia("secs", secretariasCache, 12, $("secs-tbody").closest(".tabela-rolavel"), desenhaSecretarias)
         .map(
           (s) =>
             `<tr class="${s.is_ativa ? "" : "inativa"}"><td class="nowrap"><b>${esc(s.sigla)}</b></td>` +
@@ -311,31 +411,32 @@ function desenhaSecretarias() {
               s.tipo === "crawl" ? "Portal: baixa os PDFs do site" : s.tipo === "coleta" ? "Coleta: API ou tabela, gera CSV"
               : s.sigla === "IOEPA" ? "Diário Oficial do Estado" : "Fonte de API (dados abertos)"
             }">${s.tipo === "crawl" ? "Portal" : s.tipo === "coleta" ? "Coleta" : s.sigla === "IOEPA" ? "Diário" : "API"}</span></td>` +
-            `<td class="url" title="${esc(s.url_base)}">${esc(s.url_base)}${
-              s.tipo === "crawl" ? ` <button class="mini" data-url-id="${esc(s.id)}" data-url="${esc(s.url_base)}" title="Editar URL">✎</button>`
-              : s.tipo === "coleta" ? ` <button class="mini" data-coleta-id="${s.id}" title="Editar a configuração desta fonte (abre o formulário acima)">✎ config</button>` : ""
-            }</td>` +
-            `<td class="c nowrap">${s.tipo === "crawl" ? `${rotuloProfundidade(s.max_depth)} <button class="mini" data-depth-id="${s.id}" data-depth="${s.max_depth ?? ""}" title="Editar profundidade">✎</button>` : '<span class="muted">—</span>'}</td>` +
+            `<td class="url" title="${esc(s.url_base)}">${
+              s.tipo === "crawl" ? lapis(`data-url-id="${esc(s.id)}" data-url="${esc(s.url_base)}"`, "Editar URL")
+              : s.tipo === "coleta" ? ` <button type="button" class="mini fantasma" data-coleta-id="${s.id}" title="Editar a configuração desta fonte (abre o formulário em Coletar)">${ico("lapis")}config</button>` : ""
+            } ${esc(s.url_base.replace(/^https?:\/\//, ""))}</td>` +
+            `<td class="c nowrap">${s.tipo === "crawl" ? `${rotuloProfundidade(s.max_depth)}${lapis(`data-depth-id="${s.id}" data-depth="${s.max_depth ?? ""}"`, "Editar profundidade")}` : '<span class="muted">—</span>'}</td>` +
             `<td class="c nowrap">${
               s.tipo === "coleta" ? (s.coleta?.modo === "arquivos" ? "arquivos"
-                : `CSV <span class="tag-perm" title="Esta fonte só gera uma planilha CSV com a lista; NÃO baixa os arquivos que a lista cita. Para baixar arquivos (Drive, PDFs), use o tipo 'Lista de arquivos' em ✎ config.">(não baixa arquivos)</span>`) : s.tipo !== "crawl" ? '<span class="muted">—</span>' :
-              `${s.pdf_filtro === null ? "padrão" : s.pdf_filtro === "" ? "todos" : `<code title="${esc(s.pdf_filtro)}">regex</code>`} <button class="mini" data-filtro-id="${esc(s.id)}" data-filtro="${esc(s.pdf_filtro ?? "")}" data-filtro-null="${s.pdf_filtro === null}" title="Editar filtro de PDFs">✎</button>`
+                : s.coleta?.modo === "arquivo" ? `arquivo <span class="tag-perm" title="Esta fonte guarda o arquivo como veio do site (PDF, .zip, mapa…); não vira CSV.">(como veio do site)</span>`
+                : `CSV <span class="tag-perm" title="Esta fonte só gera uma planilha CSV com a lista; NÃO baixa os arquivos que a lista cita. Para baixar arquivos (Drive, PDFs), use o tipo 'Lista de arquivos' no botão config.">(não baixa arquivos)</span>`) : s.tipo !== "crawl" ? '<span class="muted">—</span>' :
+              `${s.pdf_filtro === null ? "padrão" : s.pdf_filtro === "" ? "todos" : `<code title="${esc(s.pdf_filtro)}">regex</code>`}${lapis(`data-filtro-id="${esc(s.id)}" data-filtro="${esc(s.pdf_filtro ?? "")}" data-filtro-null="${s.pdf_filtro === null}"`, "Editar filtro de PDFs")}`
             }</td>` +
             `<td class="nowrap">${
               s.tipo === "crawl" || s.tipo === "coleta" || s.sigla === "IOEPA"
-                ? `<input type="checkbox" data-agenda-id="${s.id}" ${s.agendada ? "checked" : ""} title="Raspar todo dia"> ` +
-                  `<input type="time" data-hora-id="${s.id}" value="${esc(s.agenda_hora || "06:00")}" ${s.agendada ? "" : "disabled"} style="width:6.5rem">`
+                ? `<input type="checkbox" data-agenda-id="${s.id}" ${s.agendada ? "checked" : ""} title="Raspar todo dia" aria-label="Raspar ${esc(s.sigla)} todo dia"> ` +
+                  `<input type="time" data-hora-id="${s.id}" value="${esc(s.agenda_hora || "06:00")}" ${s.agendada ? "" : "disabled"} aria-label="Horário da agenda de ${esc(s.sigla)}">`
                 : '<span class="muted">—</span>'
             }</td>` +
             `<td class="c nowrap"><span class="badge ${s.is_ativa ? "COMPLETED" : "CANCELLED"}">${s.is_ativa ? "Ativa" : "Inativa"}</span></td>` +
-            `<td class="nowrap"><button class="mini" data-toggle-id="${s.id}" data-ativa="${s.is_ativa}">${
+            `<td class="nowrap"><button type="button" class="mini fantasma" data-toggle-id="${s.id}" data-ativa="${s.is_ativa}">${
               s.is_ativa ? "desativar" : "reativar"
             }</button>${
-              s.tipo === "crawl" || s.tipo === "coleta" ? ` <button class="mini" data-del-id="${s.id}" data-sigla="${esc(s.sigla)}" title="Excluir fonte e histórico (os arquivos baixados ficam)">excluir</button>` : ""
+              s.tipo === "crawl" || s.tipo === "coleta" ? ` <button type="button" class="mini icone perigo" data-del-id="${s.id}" data-sigla="${esc(s.sigla)}" title="Excluir fonte e histórico (os arquivos baixados ficam)" aria-label="Excluir ${esc(s.sigla)}">${ico("lixo")}</button>` : ""
             }</td></tr>`
         )
         .join("")
-    : '<tr><td colspan="8" class="empty">vazio</td></tr>';
+    : '<tr><td colspan="8" class="empty">nenhuma fonte cadastrada</td></tr>';
   const sel = $("f-sec");
   const cur = sel.value;
   sel.innerHTML =
@@ -389,7 +490,7 @@ $("secs-tbody").addEventListener("click", async (e) => {
     } else if (btn.dataset.coletaId) {
       editarColeta(btn.dataset.coletaId);
     } else if (btn.dataset.urlId) {
-      const v = prompt("Nova URL base", btn.dataset.url);
+      const v = await perguntar({ titulo: "Nova URL base", valor: btn.dataset.url });
       if (v === null || !v.trim() || v.trim() === btn.dataset.url) return;
       await api(`/secretarias/${btn.dataset.urlId}`, {
         method: "PATCH",
@@ -400,7 +501,11 @@ $("secs-tbody").addEventListener("click", async (e) => {
       loadSecretarias();
     } else if (btn.dataset.filtroId) {
       const atual = btn.dataset.filtroNull === "true" ? "" : (btn.dataset.filtro === "" ? "*" : btn.dataset.filtro);
-      const v = prompt("Quais PDFs baixar?\n• vazio = padrão do sistema (só financeiros: editais, contratos…)\n• * = todos os PDFs do site\n• ou uma regex, ex.: remunera|inativ", atual);
+      const v = await perguntar({
+        titulo: "Quais PDFs baixar?",
+        texto: "• vazio = padrão do sistema (só financeiros: editais, contratos…)\n• * = todos os PDFs do site\n• ou uma regex, ex.: remunera|inativ",
+        valor: atual,
+      });
       if (v === null) return;
       await api(`/secretarias/${btn.dataset.filtroId}`, {
         method: "PATCH",
@@ -410,13 +515,21 @@ $("secs-tbody").addEventListener("click", async (e) => {
       toast("Filtro atualizado — vale a partir da próxima tarefa");
       loadSecretarias();
     } else if (btn.dataset.delId) {
-      if (!confirm(`Excluir ${btn.dataset.sigla}? Remove a fonte e o histórico dela do painel. Os arquivos já baixados NÃO são apagados.`)) return;
+      if (!(await confirmar({
+        titulo: `Excluir ${btn.dataset.sigla}?`,
+        texto: "Remove a fonte e o histórico dela do painel. Os arquivos já baixados NÃO são apagados.",
+        sim: "Excluir", perigo: true,
+      }))) return;
       const r = await api(`/secretarias/${btn.dataset.delId}`, { method: "DELETE" });
       toast(`${r.excluida} excluída (${r.documentos_removidos} registros removidos)`);
       loadSecretarias(); loadJobs(); loadDocuments();
     } else if (btn.dataset.depthId) {
       const cur = btn.dataset.depth;
-      const v = prompt("Profundidade: quantos cliques o robô anda a partir da URL cadastrada até achar os PDFs.\n• 0 = só a própria página\n• 1 = ela e as páginas que ela linka\n• 2, 3… = mais níveis (mais lento)\n• vazio = padrão do sistema", cur);
+      const v = await perguntar({
+        titulo: "Profundidade",
+        texto: "Quantos cliques o robô anda a partir da URL cadastrada até achar os PDFs.\n• 0 = só a própria página\n• 1 = ela e as páginas que ela linka\n• 2, 3… = mais níveis (mais lento)\n• vazio = padrão do sistema",
+        valor: cur,
+      });
       if (v === null) return;
       const n = v.trim() === "" ? null : parseInt(v, 10);
       if (n !== null && (isNaN(n) || n < 0 || n > 10))
@@ -490,11 +603,11 @@ function colConfig() {
 }
 
 const COL_CAMINHO = {
-  json: "onde estão os dados (opcional) — ex.: dados.itens · vazio = acha sozinho",
-  arquivos: "onde está a lista (opcional) — ex.: dados.itens · vazio = acha sozinho",
-  tabela_html: "tabela (opcional) — seletor CSS, ex.: table.lista · vazio = a maior tabela da página",
-  planilha: "aba da planilha ou arquivo dentro do .zip (opcional) — ex.: Resultados · IFDM* = todas que começam assim",
-  arquivo: "(não se aplica: o arquivo é guardado como veio)",
+  json: "ex.: dados.itens · vazio = acha sozinho",
+  arquivos: "ex.: dados.itens · vazio = acha sozinho",
+  tabela_html: "seletor CSS da tabela, ex.: table.lista · vazio = a maior tabela da página",
+  planilha: "aba da planilha ou arquivo dentro do .zip, ex.: Resultados · IFDM* = todas que começam assim",
+  arquivo: "não se aplica: o arquivo é guardado como veio",
 };
 
 function colAjustaModo() {
@@ -535,6 +648,8 @@ function colLimpa() {
   $("col-preview").innerHTML = "";
   $("col-catalogo-info").hidden = true;
   $("col-avancado").open = false;
+  colDoCatalogo = false;
+  colSiglaDoCatalogo = "";
   colAjustaModo();
 }
 $("col-cancelar-edicao").addEventListener("click", colLimpa);
@@ -542,6 +657,11 @@ $("col-cancelar-edicao").addEventListener("click", colLimpa);
 // ---------- bases prontas (catalogo) ----------
 
 let colCatalogo = [];
+let colDoCatalogo = false; // o formulario mostra a receita de uma base, sem edicao de quem usa
+let colSiglaDoCatalogo = ""; // sigla que o catalogo pos (trocar de base troca a sigla; a digitada fica)
+$("col-form").addEventListener("input", (e) => {
+  if (e.target.id !== "col-catalogo") colDoCatalogo = false;
+});
 const COL_SITUACAO = {
   automatica: "Coleta automática",
   pesada: "Automática, com arquivo grande — leia a observação",
@@ -573,14 +693,32 @@ $("col-catalogo").addEventListener("change", () => {
   const info = $("col-catalogo-info");
   info.hidden = !b;
   if (!b) return;
-  const fonte = `<b>${esc(b.nome)}</b> · ${esc(b.orgao)} · conferida em ${esc(b.conferido_em)}`;
+  const fonte = `<b>${esc(b.nome)}</b><span class="catalogo-meta">${esc(b.orgao)} · conferida em ${esc(b.conferido_em)}</span>`;
+  info.className = "callout catalogo-info" + (b.config ? (b.situacao === "pesada" ? " aviso" : " ok") : " aviso");
   if (!b.config) {
-    info.innerHTML = `${fonte}<br>⚠ <b>Sem coleta automática:</b> ${esc(b.motivo)}<br><b>Como obter:</b> ${esc(b.como_obter)}`;
+    info.innerHTML = `${fonte}<p><b>Sem coleta automática.</b> ${esc(b.motivo)}</p><p><b>Como obter:</b> ${esc(b.como_obter)}</p>`;
+    // a receita da base escolhida antes nao pode ficar parecendo a desta
+    if (colDoCatalogo && !colEditandoId) {
+      const sigla = $("col-sigla").value;
+      $("col-form").reset();
+      $("col-catalogo").value = b.id;
+      if (sigla !== colSiglaDoCatalogo) $("col-sigla").value = sigla;
+      $("col-avancado").open = false;
+      $("col-preview").innerHTML = "";
+      colDoCatalogo = false;
+      colSiglaDoCatalogo = "";
+      colAjustaModo();
+    }
     return;
   }
-  info.innerHTML = `${fonte}<br>${esc(b.obs)}`;
+  info.innerHTML = `${fonte}<p>${esc(b.obs)}</p>`;
   colPreenche(b.config);
-  if (!colEditandoId && !$("col-sigla").value.trim()) $("col-sigla").value = b.sigla || "";
+  const sigla = $("col-sigla");
+  if (!colEditandoId && (!sigla.value.trim() || sigla.value === colSiglaDoCatalogo)) {
+    sigla.value = b.sigla || "";
+    colSiglaDoCatalogo = sigla.value;
+  }
+  colDoCatalogo = true;
   $("col-preview").innerHTML = "";
 });
 colCarregaCatalogo();
@@ -604,7 +742,7 @@ function editarColeta(id) {
 $("col-testar").addEventListener("click", async () => {
   if (!$("col-url").value.trim()) return toast("Informe a URL", true);
   $("col-testar").disabled = true;
-  $("col-preview").innerHTML = "buscando a primeira página…";
+  $("col-preview").innerHTML = '<p class="callout carregando">buscando a primeira página…</p>';
   try {
     // editando: os cabecalhos chegam mascarados; a API usa os valores guardados da fonte
     const r = await api("/coletas/testar" + (colEditandoId ? `?fonte=${encodeURIComponent(colEditandoId)}` : ""), {
@@ -612,11 +750,11 @@ $("col-testar").addEventListener("click", async () => {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(colConfig()),
     });
-    const avisos = (r.avisos || []).map((a) => `<div>⚠ ${esc(a)}</div>`).join("");
+    const avisos = (r.avisos || []).map((a) => `<p class="callout aviso">${esc(a)}</p>`).join("");
     if (!r.total_na_pagina) {
       $("col-preview").innerHTML = avisos + (colConfig().filtro
-        ? "⚠ O site respondeu, mas nenhuma linha passou pelo filtro. Confira o filtro (ou teste sem ele para ver as colunas)."
-        : "⚠ O site respondeu, mas não encontrei nenhum registro. Ajuste o campo “onde estão os dados”.");
+        ? '<p class="callout aviso">O site respondeu, mas nenhuma linha passou pelo filtro. Confira o filtro (ou teste sem ele para ver as colunas).</p>'
+        : '<p class="callout aviso">O site respondeu, mas não encontrei nenhum registro. Ajuste o campo “onde estão os dados”.</p>');
     } else {
       // varias combinacoes de variaveis: a previa mostra so a primeira
       const combos = r.combinacoes > 1 ? ` — do 1º de ${r.combinacoes} pedidos (um por combinação das variáveis)` : "";
@@ -624,7 +762,7 @@ $("col-testar").addEventListener("click", async () => {
       const parcial = r.parcial ? " A prévia leu só o começo do arquivo; a coleta lê tudo." : "";
       const oque = colConfig().modo === "arquivo" ? "arquivo(s) a guardar" : "registro(s) na 1ª página";
       $("col-preview").innerHTML = avisos +
-        `<div>✅ ${total} ${oque}${combos}, ${r.colunas.length} coluna(s).${parcial} Prévia:</div>` +
+        `<p class="callout ok">${total} ${oque}${combos}, ${r.colunas.length} coluna(s).${parcial} Prévia:</p>` +
         `<div class="prev-wrap"><table><thead><tr>${r.colunas.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>` +
         r.linhas.map((l) => `<tr>${r.colunas.map((c) => `<td title="${esc(l[c])}">${esc(l[c])}</td>`).join("")}</tr>`).join("") +
         "</tbody></table></div>";
@@ -687,21 +825,21 @@ async function loadJobs() {
 function desenhaJobs() {
   const jobs = jobsDados;
   $("jobs-tbody").innerHTML = jobs.length
-    ? fatia("jobs", jobs, 10, $("jobs-tbody").closest("table"), desenhaJobs)
+    ? fatia("jobs", jobs, 10, $("jobs-tbody").closest(".tabela-rolavel"), desenhaJobs)
         .map(
           (j) =>
             `<tr><td class="mono" title="${j.job_id}">${j.job_id.slice(0, 8)}…</td>` +
             `<td class="nowrap">${esc(j.secretaria)}</td><td class="nowrap">${badge(j.status)}</td>` +
-            `<td>${j.pdfs_descobertos > 0 ? barra(Math.min(100, Math.round(((j.pdfs_baixados_sucesso + j.pdfs_falhas + (j.sem_dados || 0)) * 100) / j.pdfs_descobertos)), j.status === "COMPLETED", j.status === "COMPLETED" && j.pdfs_baixados_sucesso === 0) : "–"}</td>` +
+            `<td>${j.pdfs_descobertos > 0 ? barra(Math.min(100, Math.round(((j.pdfs_baixados_sucesso + j.pdfs_falhas + (j.sem_dados || 0)) * 100) / j.pdfs_descobertos)), j.status === "COMPLETED", j.status === "COMPLETED" && j.pdfs_baixados_sucesso === 0, j.status === "RUNNING") : "–"}</td>` +
             `<td>${j.pdfs_descobertos}</td><td class="${j.pdfs_baixados_sucesso ? "n-ok" : "n-zero"}">${j.pdfs_baixados_sucesso}</td>` +
             `<td class="${j.pdfs_falhas ? "n-ruim" : "n-zero"}">${j.pdfs_falhas}</td><td class="mono">${fmtDate(j.started_at)}</td>` +
             `<td class="nowrap">${
               j.status === "RUNNING"
-                ? `<button class="mini" data-cancel="${j.job_id}" title="Interrompe a tarefa (o que já foi baixado fica)">cancelar</button> `
+                ? `<button type="button" class="mini perigo" data-cancel="${j.job_id}" title="Interrompe a tarefa (o que já foi baixado fica)">cancelar</button> `
                 : ""
             }${
               j.pdfs_baixados_sucesso > 0
-                ? `<a class="mini" href="${API}/jobs/${j.job_id}/download" title="Baixa todos os arquivos desta tarefa em um .zip">⬇ zip</a>`
+                ? `<a class="mini" href="${API}/jobs/${j.job_id}/download" title="Baixa todos os arquivos desta tarefa em um .zip">${ico("baixar")}zip</a>`
                 : ""
             }</td></tr>`
         )
@@ -712,7 +850,7 @@ function desenhaJobs() {
 $("jobs-tbody").addEventListener("click", async (e) => {
   const b = e.target.closest("button[data-cancel]");
   if (!b) return;
-  if (!confirm("Cancelar esta tarefa? O que já foi baixado é mantido.")) return;
+  if (!(await confirmaCancelar())) return;
   b.disabled = true;
   try {
     const r = await api(`/jobs/${b.dataset.cancel}/cancel`, { method: "POST" });
@@ -821,14 +959,14 @@ const rotuloPeriodo = (v) => {
   return m ? `${a}-${m.padStart(2, "0")}` : a;
 };
 
-// Texto da confirmacao: mostra exatamente o que vai ser pedido
-function resumoColeta(acao, orgaos) {
+// Texto da confirmacao: mostra exatamente o que vai ser pedido (o titulo da janela diz a acao)
+function resumoColeta(orgaos) {
   const ds = $("folha-dataset");
   const semPeriodo = $("folha-de").disabled;
   const per = semPeriodo ? "sem período (inventário atual)"
     : `${rotuloPeriodo($("folha-de").value)} até ${rotuloPeriodo($("folha-ate").value)}`;
   const orgs = orgaos ? `${orgaos.length} órgão(s): ${orgaos.slice(0, 8).join(", ")}${orgaos.length > 8 ? "…" : ""}` : "todos os órgãos";
-  return `${acao}?\n\n• Dataset: ${ds.options[ds.selectedIndex].text}\n• Período: ${per}\n• Órgãos: ${orgs}` +
+  return `• Dataset: ${ds.options[ds.selectedIndex].text}\n• Período: ${per}\n• Órgãos: ${orgs}` +
     `${$("folha-force").checked ? "\n• Recoletar: sim (consulta tudo de novo)" : ""}`;
 }
 
@@ -916,7 +1054,7 @@ $("btn-folha").addEventListener("click", async () => {
   if (!todos && !orgaos.length) return toast("Selecione ao menos um órgão (ou marque todos)", true);
   const [anoIni, mesIni] = $("folha-de").value.split("-").map(Number);
   const [anoFim, mesFim] = $("folha-ate").value.split("-").map(Number);
-  if (!confirm(resumoColeta("Coletar agora", orgaos))) return;
+  if (!(await confirmar({ titulo: "Coletar agora?", texto: resumoColeta(orgaos), sim: "Coletar" }))) return;
   $("btn-folha").disabled = true;
   try {
     const r = await api("/transparencia/start", {
@@ -981,8 +1119,8 @@ function desenhaFila() {
       return `<tr><td class="nowrap">${esc(ordem)}</td><td>${esc(i.nome)}${i.recoletar ? ' <span class="hint">(recoletar)</span>' : ""}</td>` +
         `<td class="nowrap">${esc(i.periodo)}</td><td>${esc(i.orgaos)}</td>` +
         `<td class="nowrap"><span class="badge ${cls}" title="${esc(i.erro || "")}">${esc(rot)}</span></td>` +
-        `<td>${i.status === "RODANDO" ? '<span class="hint">veja o progresso no topo</span>'
-          : `<button class="mini" data-fila-del="${esc(i.id)}" title="Tirar da fila">×</button>`}</td></tr>`;
+        `<td>${i.status === "RODANDO" ? '<span class="hint nowrap">veja o progresso no Painel</span>'
+          : `<button type="button" class="mini icone" data-fila-del="${esc(i.id)}" title="Tirar da fila" aria-label="Tirar da fila">${ico("x")}</button>`}</td></tr>`;
     })
     .join("");
 }
@@ -998,7 +1136,7 @@ $("btn-fila").addEventListener("click", async () => {
   if (!todos && !orgaos.length) return toast("Selecione ao menos um órgão (ou marque todos)", true);
   const [anoIni, mesIni] = $("folha-de").value.split("-").map(Number);
   const [anoFim, mesFim] = $("folha-ate").value.split("-").map(Number);
-  if (!confirm(resumoColeta("Pôr na fila (uma por vez)", orgaos))) return;
+  if (!(await confirmar({ titulo: "Pôr na fila (uma por vez)?", texto: resumoColeta(orgaos), sim: "Pôr na fila" }))) return;
   $("btn-fila").disabled = true;
   try {
     const r = await api("/fila", {
@@ -1029,7 +1167,11 @@ $("fila-tbody").addEventListener("click", async (e) => {
 });
 
 $("fila-esvaziar").addEventListener("click", async () => {
-  if (!confirm("Tirar da fila tudo o que ainda não começou?\n(A coleta que está rodando continua — para ela, use cancelar no progresso.)")) return;
+  if (!(await confirmar({
+    titulo: "Tirar da fila tudo o que ainda não começou?",
+    texto: "A coleta que está rodando continua — para ela, use cancelar no progresso.",
+    sim: "Esvaziar fila", perigo: true,
+  }))) return;
   try {
     const r = await api("/fila/esvaziar", { method: "POST" });
     toast(`${r.removidos} coleta(s) tirada(s) da fila`);
@@ -1059,12 +1201,14 @@ async function loadDocuments() {
           (i) =>
             `<tr><td class="url" title="${esc(i.url_origem)}">${esc(i.url_origem)}</td>` +
             `<td class="nowrap">${badge(i.status_download)}</td>` +
-            `<td>${i.magic_byte_valido === null ? "—" : i.magic_byte_valido ? "✅" : "❌"}</td>` +
-            `<td>${fmtBytes(i.tamanho_bytes)}</td>` +
+            `<td class="c">${i.magic_byte_valido === null ? '<span class="muted">—</span>' : i.magic_byte_valido
+              ? `<span class="sim" title="É um PDF de verdade">${ico("check")}<span class="so-leitor">sim</span></span>`
+              : `<span class="nao" title="O arquivo não é um PDF">${ico("x")}<span class="so-leitor">não</span></span>`}</td>` +
+            `<td class="nowrap">${fmtBytes(i.tamanho_bytes)}</td>` +
             `<td class="mono" title="${esc(i.hash_sha256)}">${i.hash_sha256 ? esc(i.hash_sha256.slice(0, 10)) + "…" : "—"}</td>` +
             `<td class="mono">${
               i.minio_path
-                ? `<a href="${API}/documents/${esc(i.id)}/file" target="_blank" rel="noopener" title="${esc(i.minio_path)}">${esc(i.minio_path)}</a> <a class="mini" href="${API}/documents/${esc(i.id)}/file?download=true" title="Baixar arquivo">⬇</a>`
+                ? `<a class="mini icone" href="${API}/documents/${esc(i.id)}/file?download=true" title="Baixar arquivo" aria-label="Baixar arquivo">${ico("baixar")}</a> <a href="${API}/documents/${esc(i.id)}/file" target="_blank" rel="noopener" title="${esc(i.minio_path)}">${esc(i.minio_path)}</a>`
                 : "—"
             }</td>` +
             `<td class="mono" title="encontrado em ${fmtDate(i.created_at)}">${fmtDate(i.downloaded_at || i.created_at)}</td></tr>`
@@ -1118,7 +1262,7 @@ async function loadProgressoTarefas() {
     if (g.tarefas_rodando >= 2) {
       const pg = g.percentual ?? 0;
       $("prog-geral-txt").textContent = `Geral: ${g.tarefas_rodando} tarefas rodando — ${g.concluidos} de ${g.total} itens`;
-      $("prog-geral-bar").style.width = pg + "%";
+      $("prog-geral-bar").style.setProperty("--p", fracao(pg));
       $("prog-geral-pct").textContent = pg + "%";
     }
     progRedesenha = () => {
@@ -1129,21 +1273,24 @@ async function loadProgressoTarefas() {
         const vazio = feito && t.baixados === 0 && !t.ja_existiam;  // concluida sem baixar nem achar nada guardado
         const falhas = (t.falhas ? ` · ${t.falhas} falha(s)` : "") + (t.sem_dados ? ` · ${t.sem_dados} sem dados` : "");
         const quando = fmtHora(t.concluida_em);
+        // o desfecho vira icone + cor (classe ok/ruim na frase), no lugar dos sinais de texto
+        const desfecho = feito ? (vazio ? "ruim" : "ok") : falhou ? "ruim" : "";
         const texto = feito
           ? vazio
-            ? `✗ Concluída, mas nenhum arquivo foi baixado${quando ? " em " + quando : ""} — ${t.texto}${falhas}`
-            : `✓ Download concluído${quando ? " em " + quando : ""} — ${t.texto}${falhas}`
+            ? `Concluída, mas nenhum arquivo foi baixado${quando ? " em " + quando : ""} — ${t.texto}${falhas}`
+            : `Download concluído${quando ? " em " + quando : ""} — ${t.texto}${falhas}`
           : falhou
-            ? `✗ Interrompida${quando ? " em " + quando : ""} — ${t.texto}${falhas}`
+            ? `Interrompida${quando ? " em " + quando : ""} — ${t.texto}${falhas}`
             : `${t.texto}${falhas}`;
         const fechar = t.situacao === "RUNNING"
-          ? `<button class="mini" data-cancel="${esc(t.job_id)}" title="Interrompe a tarefa">cancelar</button>`
-          : `<button class="mini" data-dispensar="${esc(t.job_id)}" title="Remover da lista">×</button>`;
+          ? `<button type="button" class="mini perigo" data-cancel="${esc(t.job_id)}" title="Interrompe a tarefa">cancelar</button>`
+          : `<button type="button" class="mini icone" data-dispensar="${esc(t.job_id)}" title="Remover da lista" aria-label="Remover da lista">${ico("x")}</button>`;
         const pct = feito && t.percentual == null ? 100 : t.percentual;
         return `<div class="prog-item"><div class="prog-resumo"><span><b>${esc(t.fonte)}</b> <span class="hint">${esc(t.descricao)}</span></span>` +
-          `<span class="nowrap">${badge(t.situacao)} ${fechar}</span></div>` +
-          `${pct == null ? "" : barra(Number(pct) || 0, feito, vazio)}` +
-          `${chips(t.baixados, t.falhas || 0, t.sem_dados || 0, t.total, t.ja_existiam || 0)}<div class="hint">${esc(texto)}</div></div>`;
+          `<span class="prog-acoes">${badge(t.situacao)} ${fechar}</span></div>` +
+          `${pct == null ? "" : barra(Number(pct) || 0, feito, vazio, t.situacao === "RUNNING")}` +
+          `${chips(t.baixados, t.falhas || 0, t.sem_dados || 0, t.total, t.ja_existiam || 0)}` +
+          `<div class="hint ${desfecho}">${desfecho ? ico(desfecho === "ok" ? "check" : "x") : ""}${esc(texto)}</div></div>`;
       })
       .join("");
     };
@@ -1156,7 +1303,7 @@ async function loadProgressoTarefas() {
 $("prog-tarefas-lista").addEventListener("click", async (e) => {
   const c = e.target.closest("button[data-cancel]");
   if (c) {
-    if (!confirm("Cancelar esta tarefa? O que já foi baixado é mantido.")) return;
+    if (!(await confirmaCancelar())) return;
     try {
       const r = await api(`/jobs/${c.dataset.cancel}/cancel`, { method: "POST" });
       toast(`Tarefa cancelada (${r.pendentes_removidos} pendente(s) descartado(s))`);
@@ -1170,20 +1317,32 @@ $("prog-tarefas-lista").addEventListener("click", async (e) => {
   loadProgressoTarefas();
 });
 
+// A API nao respondeu: onde ainda esta escrito "carregando" entra um aviso.
+// O que ja estava desenhado fica como esta (uma falha passageira nao apaga a tabela).
+function semResposta(idTbody, colunas) {
+  const tb = $(idTbody);
+  if (tb.querySelector("td.carregando"))
+    tb.innerHTML = `<tr><td colspan="${colunas}" class="empty erro">sem resposta da API</td></tr>`;
+}
+const semSecretarias = () => {
+  semResposta("secs-tbody", 8);
+  if ($("secretaria-checks").querySelector(".carregando")) $("secretaria-checks").innerHTML = '<span class="empty">sem resposta da API</span>';
+};
+
 function refreshAll() {
   loadOverview();
   loadProgressoTarefas();
-  loadJobs();
-  loadDocuments();
+  loadJobs().catch(() => semResposta("jobs-tbody", 9));
+  loadDocuments().catch(() => semResposta("docs-tbody", 7));
   loadFila().catch(() => {});
   loadDrive();
   // self-healing: o que falhar no boot (API ainda subindo) retenta aqui
   // ate conseguir uma vez — depois nao re-entra p/ nao apagar a selecao
-  if (!secsLoaded) loadSecretarias().catch(() => {});
+  if (!secsLoaded) loadSecretarias().catch(semSecretarias);
   if (!folhaOpcoesLoaded) loadFolhaOpcoes();
 }
 
-loadSecretarias().catch(() => {}).then(refreshAll);
+loadSecretarias().catch(semSecretarias).then(refreshAll);
 loadFolhaOpcoes();
 // aba em segundo plano nao consulta (cada aba aberta multiplicava a carga);
 // ao voltar para a aba, atualiza na hora
@@ -1192,7 +1351,23 @@ document.addEventListener("visibilitychange", () => {
   if (!document.hidden && $("autorefresh").checked) refreshAll();
 });
 
+// Frase de estado no topo de um painel (.callout). tom: "" (informativo) | ok | aviso | erro
+function poeEstado(id, texto, tom = "") {
+  $(id).textContent = texto;
+  $(id).className = "callout" + (tom ? " " + tom : "");
+}
+
 // ---------- Atualização automática dos dados abertos ----------
+// A lista vem em grupos, pelo prefixo do nome interno do dado (sem prefixo = primeiro grupo),
+// na ordem em que a API manda
+const AUTO_GRUPOS = [
+  ["tjpa_", "TJPA — Tribunal de Justiça"], ["dpepa_", "DPE-PA — Defensoria Pública"],
+  ["alepa_", "ALEPA — Assembleia Legislativa"], ["tcm_", "TCM-PA — Tribunal de Contas dos Municípios"],
+  ["mppa_", "MPPA — Ministério Público"], ["sigplan_", "SIGPLAN"],
+];
+const AUTO_GRUPO_GERAL = "Portal da Transparência do Estado e Diário Oficial";
+const autoGrupoDe = (slug) => (AUTO_GRUPOS.find(([prefixo]) => slug.startsWith(prefixo)) || [null, AUTO_GRUPO_GERAL])[1];
+
 // carrega UMA vez (nao em refreshAll: apagaria as marcacoes em andamento)
 async function loadAuto() {
   try {
@@ -1204,20 +1379,28 @@ async function loadAuto() {
     autoSugestao = c.sugestao_diaria || [];
     const esp = c.frequencias || {};
     const opt = (v, t, atual) => `<option value="${v}"${atual === v ? " selected" : ""}>${t}</option>`;
-    $("auto-lista").innerHTML = c.disponiveis.map((d) =>
-      `<label style="display:block"><input type="checkbox" class="auto-ck" value="${esc(d.slug)}"${marcados.has(d.slug) ? " checked" : ""}> ${esc(d.nome)} ` +
-      `<select class="auto-f" data-slug="${esc(d.slug)}">${opt("", "padrão", esp[d.slug] || "")}${opt("diaria", "todo dia", esp[d.slug])}` +
-      `${opt("semanal", "segunda", esp[d.slug])}${opt("mensal", "dia 1", esp[d.slug])}</select></label>`
+    const grupos = new Map();
+    c.disponiveis.forEach((d) => {
+      const g = autoGrupoDe(d.slug);
+      if (!grupos.has(g)) grupos.set(g, []);
+      grupos.get(g).push(d);
+    });
+    $("auto-lista").innerHTML = [...grupos].map(([grupo, dados]) =>
+      `<div class="auto-grupo"><h4>${esc(grupo)}</h4><div class="auto-itens">` + dados.map((d) =>
+        `<label class="auto-item" title="${esc(d.nome)}"><input type="checkbox" class="auto-ck" value="${esc(d.slug)}"${marcados.has(d.slug) ? " checked" : ""}>` +
+        `<span class="auto-nome">${esc(d.nome)}</span>` +
+        `<select class="auto-f" data-slug="${esc(d.slug)}" aria-label="Frequência de ${esc(d.nome)}">${opt("", "padrão", esp[d.slug] || "")}${opt("diaria", "todo dia", esp[d.slug])}` +
+        `${opt("semanal", "segunda", esp[d.slug])}${opt("mensal", "dia 1", esp[d.slug])}</select></label>`
+      ).join("") + `</div></div>`
     ).join("");
     const nome = { diaria: "todo dia", semanal: "toda segunda-feira", mensal: "todo dia 1" };
     const cont = {};
     c.datasets.forEach((s) => { const f = esp[s] || c.frequencia; cont[f] = (cont[f] || 0) + 1; });
     const resumo = Object.keys(nome).filter((f) => cont[f]).map((f) => `${cont[f]} ${nome[f]}`).join(", ");
-    $("auto-estado").textContent = c.ativa
-      ? `Ativo: ${c.datasets.length} dado(s) (${resumo}), às ${c.hora} (Belém).`
-      : "Desativado: nenhum dado se atualiza sozinho. Marque o que quer, salve e ligue “Atualizar sozinho”.";
+    if (c.ativa) poeEstado("auto-estado", `Ativo: ${c.datasets.length} dado(s) (${resumo}), às ${c.hora} (Belém).`, "ok");
+    else poeEstado("auto-estado", "Desativado: nenhum dado se atualiza sozinho. Marque o que quer, salve e ligue “Atualizar sozinho”.");
   } catch (e) {
-    $("auto-estado").textContent = "Não consegui consultar a atualização automática agora.";
+    poeEstado("auto-estado", "Não consegui consultar a atualização automática agora.", "erro");
   }
 }
 $("auto-todos").addEventListener("click", () => document.querySelectorAll(".auto-ck").forEach((c) => { c.checked = true; }));
@@ -1253,12 +1436,11 @@ async function loadAviso() {
     $("aviso-rem").value = c.remetente || "";
     $("aviso-senha").value = "";
     $("aviso-ativa").checked = !!c.ativa;
-    $("aviso-estado").textContent = c.ativa
-      ? `Ativo: ${c.destinatarios.length} destinatário(s) recebem um e-mail a cada coleta com arquivos novos.`
-      : "Desativado: ninguém recebe aviso. Preencha, salve e marque “Avisar”.";
+    if (c.ativa) poeEstado("aviso-estado", `Ativo: ${c.destinatarios.length} destinatário(s) recebem um e-mail a cada coleta com arquivos novos.`, "ok");
+    else poeEstado("aviso-estado", "Desativado: ninguém recebe aviso. Preencha, salve e ligue “Avisar”.");
     if (!c.smtp_host) $("aviso-smtp").open = true;
   } catch (e) {
-    $("aviso-estado").textContent = "Não consegui consultar o aviso agora.";
+    poeEstado("aviso-estado", "Não consegui consultar o aviso agora.", "erro");
   }
 }
 function dadosAviso() {
@@ -1295,9 +1477,9 @@ async function loadDrive(forcar) {
   try {
     const d = await api("/drive");
     const ult = d.ultimo;
-    let estado = d.conectado ? "✅ Conta Google conectada." : "⚠ Conta Google ainda não conectada — abra “Conectar conta Google” abaixo.";
+    let estado = d.conectado ? "Conta Google conectada." : "Conta Google ainda não conectada — abra “Conectar conta Google” abaixo.";
     if (ult) estado += ` Último envio: ${ult.situacao === "RUNNING" ? "em andamento" : ROTULOS[ult.situacao] || ult.situacao} — ${ult.texto}`;
-    $("drive-estado").textContent = estado;
+    poeEstado("drive-estado", estado, d.conectado ? "ok" : "aviso");
     $("drive-enviar").disabled = !d.conectado || (ult && ult.situacao === "RUNNING");
     $("drive-desconectar").hidden = !d.conectado;
     if (!d.conectado) $("drive-conexao").open = true;
@@ -1306,7 +1488,7 @@ async function loadDrive(forcar) {
       d.pastas.map((p) => `<option value="${esc(p)}">só a pasta ${esc(p)}</option>`).join("");
     sel.value = d.pastas.includes(atual) ? atual : "";
   } catch (e) {
-    $("drive-estado").textContent = "Não consegui consultar o Drive agora.";
+    poeEstado("drive-estado", "Não consegui consultar o Drive agora.", "erro");
   }
 }
 
@@ -1318,7 +1500,11 @@ $("drive-enviar").addEventListener("click", async () => {
   const link = $("drive-link").value.trim();
   if (!link) return toast("Cole o link da pasta do Drive", true);
   const sub = $("drive-origem").value;
-  if (!confirm(`Enviar ${sub ? "a pasta " + sub : "todos os arquivos guardados"} para esta pasta do Drive?\n\n${link}\n\nSó vai o que ainda não estiver lá. O andamento aparece em “Coleta agora”.`)) return;
+  if (!(await confirmar({
+    titulo: `Enviar ${sub ? "a pasta " + sub : "todos os arquivos guardados"} para esta pasta do Drive?`,
+    texto: `${link}\n\nSó vai o que ainda não estiver lá. O andamento aparece em “Coleta agora”.`,
+    sim: "Enviar",
+  }))) return;
   $("drive-enviar").disabled = true;
   try {
     await api("/drive/enviar", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ link, subpasta: sub }) });
@@ -1338,13 +1524,17 @@ $("drive-conectar").addEventListener("click", async () => {
     await api("/drive/conectar", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ token }) });
     $("drive-token").value = "";
     $("drive-conexao").open = false;
-    toast("Conta Google conectada ✅");
+    toast("Conta Google conectada");
     loadDrive(true);
   } catch (err) { toast(err.message, true); }
 });
 
 $("drive-desconectar").addEventListener("click", async () => {
-  if (!confirm("Desconectar a conta Google? Os arquivos que já estão no Drive continuam lá.")) return;
+  if (!(await confirmar({
+    titulo: "Desconectar a conta Google?",
+    texto: "Os arquivos que já estão no Drive continuam lá.",
+    sim: "Desconectar", perigo: true,
+  }))) return;
   try { await api("/drive/desconectar", { method: "POST" }); toast("Conta desconectada"); loadDrive(true); }
   catch (err) { toast(err.message, true); }
 });
@@ -1376,18 +1566,19 @@ async function loadRelatorio() {
       relPrimeira = false;
     }
     const x = r.resumo;
+    // um numero por ficha; "falharam" e "meses faltando" mudam de tom quando nao sao zero
     $("rel-resumo").innerHTML =
-      `<b>${x.linhas}</b> linha(s) · <b>${x.com_dados}</b> com dados · <b>${x.sem_dados}</b> sem dados na fonte · ` +
-      `<b style="color:${x.falharam ? "var(--red)" : "inherit"}">${x.falharam}</b> falharam · <b>${x.pendentes}</b> pendentes · ` +
-      `<b>${x.com_lacunas}</b> com meses faltando · ${fmtBytes(x.bytes)}`;
+      `<span><b>${x.linhas}</b> linha(s)</span><span><b>${x.com_dados}</b> com dados</span><span><b>${x.sem_dados}</b> sem dados na fonte</span>` +
+      `<span class="${x.falharam ? "ruim" : ""}"><b>${x.falharam}</b> falharam</span><span><b>${x.pendentes}</b> pendentes</span>` +
+      `<span class="${x.com_lacunas ? "atencao" : ""}"><b>${x.com_lacunas}</b> com meses faltando</span><span><b>${fmtBytes(x.bytes)}</b> no total</span>`;
     const linhas = r.linhas;
     const qAtual = relQuery();
     if (qAtual !== relUltimaQ) { if (_pag.rel) _pag.rel.p = 0; relUltimaQ = qAtual; }
     relRedesenha = () => {
     $("rel-tbody").innerHTML = linhas.length
       ? fatia("rel", linhas, 15, $("rel-tbody").closest("table").parentElement, relRedesenha).map((l) => {
-          const falha = l.falharam ? `<span style="color:var(--red)" title="${escHtml(l.periodos_com_falha.join(", "))}">${l.falharam}</span>` : "0";
-          const falt = l.lacunas_n ? `<span style="color:var(--yellow)" title="${escHtml(l.lacunas.join(", "))}">${l.lacunas_n}</span>` : "0";
+          const falha = l.falharam ? `<span class="n-ruim" title="${escHtml(l.periodos_com_falha.join(", "))}">${l.falharam}</span>` : "0";
+          const falt = l.lacunas_n ? `<span class="n-atencao" title="${escHtml(l.lacunas.join(", "))}">${l.lacunas_n}</span>` : "0";
           return `<tr><td>${escHtml(l.nome)}</td><td class="nowrap"><b>${escHtml(l.orgao)}</b></td>` +
             `<td class="nowrap mono">${escHtml(l.de)}${l.ate && l.ate !== l.de ? " a " + escHtml(l.ate) : ""}</td>` +
             `<td>${l.com_dados}</td><td>${l.sem_dados}</td><td>${falha}</td><td>${l.pendentes}</td><td>${falt}</td>` +
@@ -1411,15 +1602,69 @@ loadRelatorio();
 // ---------- Menu lateral: uma seção por vez ----------
 const SECOES = { painel: "Painel", coletar: "Coletar", agenda: "Agendamentos", fontes: "Fontes",
                  documentos: "Documentos", relatorios: "Relatórios", envios: "Envios e avisos" };
+// frase curta embaixo do titulo de cada secao
+const SECOES_SUB = {
+  painel: "O que está rodando, o que já foi guardado e o que falhou.",
+  coletar: "Dispare uma coleta agora, ponha na fila ou cadastre uma fonte nova.",
+  agenda: "O que o sistema atualiza sozinho, e quando.",
+  fontes: "Os sites e as APIs de onde os arquivos vêm, com a agenda de cada um.",
+  documentos: "Cada arquivo encontrado e a situação do download.",
+  relatorios: "Cobertura das coletas, com exportação em CSV, Excel e PDF.",
+  envios: "Aviso por e-mail e cópia dos arquivos para o Google Drive.",
+};
+let secaoAtual = null;
+let entrandoTimer = null;
 function irPara(secao, atualizaHash = true) {
   if (!SECOES[secao]) secao = "painel";
-  document.querySelectorAll("[data-view]").forEach((el) => el.classList.toggle("fora", el.dataset.view !== secao));
-  document.querySelectorAll("#menu [data-ir]").forEach((b) => b.classList.toggle("ativo", b.dataset.ir === secao));
+  const mudou = secao !== secaoAtual;
+  secaoAtual = secao;
+  document.querySelectorAll("[data-view]").forEach((el) => {
+    const ativa = el.dataset.view === secao;
+    el.classList.toggle("fora", !ativa);
+    // .entrando: as barras de progresso crescem uma vez, na chegada (nunca na recarga de 5 s)
+    el.classList.toggle("entrando", ativa && mudou);
+  });
+  if (mudou) {
+    clearTimeout(entrandoTimer);
+    entrandoTimer = setTimeout(() => document.querySelectorAll(".entrando").forEach((el) => el.classList.remove("entrando")), 1200);
+  }
+  document.querySelectorAll("#menu [data-ir]").forEach((b, posicao) => {
+    const ativo = b.dataset.ir === secao;
+    b.classList.toggle("ativo", ativo);
+    if (ativo) $("menu").style.setProperty("--ativo", posicao); // o destaque desliza ate aqui (style.css)
+    if (ativo) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+    // em tela estreita o menu corre para o lado: traz o item ativo para dentro da faixa
+    // (mexe so na rolagem do proprio menu, nunca na da pagina)
+    const faixa = b.parentElement;
+    if (ativo && mudou && faixa.scrollWidth > faixa.clientWidth)
+      faixa.scrollLeft = b.offsetLeft - (faixa.clientWidth - b.offsetWidth) / 2;
+  });
   $("titulo-view").textContent = SECOES[secao];
+  $("sub-view").textContent = SECOES_SUB[secao];
+  document.title = `${SECOES[secao]} — Coletor de Dados Públicos`;
   try { localStorage.setItem("secao", secao); } catch (e) {}
   if (atualizaHash && location.hash !== "#" + secao) history.replaceState(null, "", "#" + secao);
   window.scrollTo(0, 0);
 }
+// Foco pelo teclado numa faixa que rola para o lado (menu em tela estreita, tabela larga):
+// o navegador nao rola quando o elemento ja aparece em parte, e ele ficava cortado.
+// So com Tab (um clique nao pode mexer no que esta debaixo do ponteiro) e so na rolagem
+// da propria faixa, nunca na da pagina.
+let focoPorTeclado = false;
+document.addEventListener("keydown", (e) => { if (e.key === "Tab") focoPorTeclado = true; }, true);
+document.addEventListener("pointerdown", () => { focoPorTeclado = false; }, true);
+document.addEventListener("focusin", (e) => {
+  if (!focoPorTeclado || !e.target.closest) return;
+  const faixa = e.target.closest("#menu, .tabela-rolavel");
+  if (!faixa || faixa === e.target || faixa.scrollWidth <= faixa.clientWidth) return;
+  const folga = 12;
+  const f = faixa.getBoundingClientRect();
+  const a = e.target.getBoundingClientRect();
+  const sobraEsq = f.left + folga - a.left; // > 0: comeca antes da borda esquerda
+  const sobraDir = a.right - (f.right - folga); // > 0: passa da borda direita
+  if (sobraEsq > 0) faixa.scrollLeft -= sobraEsq;
+  else if (sobraDir > 0) faixa.scrollLeft += Math.min(sobraDir, -sobraEsq); // sem esconder o comeco
+});
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-ir]");
   if (b) irPara(b.dataset.ir);

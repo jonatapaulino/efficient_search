@@ -1,4 +1,5 @@
 import logging
+import mimetypes
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -138,6 +139,8 @@ async def _ui_sem_cache(request, call_next):
 app.add_middleware(ProtecaoDeOrigem)
 
 
+# a imagem enxuta nao conhece .woff2: sem isto a fonte do painel sai como "application/octet-stream"
+mimetypes.add_type("font/woff2", ".woff2")
 app.mount("/ui", StaticFiles(directory=Path(__file__).parent / "static", html=True), name="ui")
 
 
