@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # Versao gravada pelo CI (semantic-release) — aparece no painel e no /health
 ARG APP_VERSION=dev
