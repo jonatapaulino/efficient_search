@@ -7,7 +7,7 @@ uvicorn==0.34.0
 sqlalchemy==2.0.36
 psycopg[binary]==3.3.9
 minio==7.2.20
-google-api-python-client==2.201.0
+google-api-python-client==2.204.1
 httpx==0.28.1
 # confere a cadeia de certificados buscada pelo TLS da coleta (app/tls.py)
 cryptography==51.0.1
