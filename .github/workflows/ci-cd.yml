@@ -50,7 +50,7 @@ jobs:
         with:
           node-version: "20"
       - name: Sintaxe do painel (JavaScript)
-        run: node --check app/static/app.js
+        run: for f in app/static/*.js; do node --check "$f"; done
       - name: docker-compose.yml valido
         run: |
           cp .env.example .env

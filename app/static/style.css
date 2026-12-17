@@ -4,10 +4,13 @@
    sombras, brilho e animacoes), com a paleta verde do painel no lugar do
    laranja. Nada vem de fora: a fonte fica em fonts/ (licenca em fonts/OFL.txt).
 
+   A abertura (secao "Inicio") tem folha propria: inicio.css.
+
    Indice: 1 fonte, 2 variaveis, 3 base, 4 animacoes, 5 estrutura
            6 lateral, 7 topo, 8 botoes, 9 campos, 10 cartoes, 11 paineis
            12 tabelas, 13 selos e fichas, 14 progresso, 15 avisos
-           16 janelas, 17 telas menores, 18 movimento reduzido
+           16 janelas e transicoes de tela, 17 telas menores
+           18 movimento e transparencia reduzidos
    ========================================================================== */
 
 /* ---------- 1. Fonte (Plus Jakarta Sans variavel, servida pelo painel) ---------- */
@@ -94,7 +97,39 @@
   --grad: linear-gradient(90deg, #25804a 0%, #6fdc8c 100%);
   --mancha-1: rgb(111 220 140 / 0.24);
   --mancha-2: rgb(37 128 74 / 0.1);
-  --luz: rgb(37 128 74 / 0.09);
+  --luz: rgb(37 128 74 / 0.1);
+  --luz-borda: rgb(37 128 74 / 0.85);
+
+  /* vidro: menu, topo, janelas, avisos e pecas soltas da abertura */
+  --vidro: rgb(255 255 255 / 0.66);
+  --vidro-topo: rgb(255 255 255 / 0.8); /* o topo passa por cima de blocos escuros */
+  --vidro-cheio: #ffffff;
+  --vidro-borda: rgb(255 255 255 / 0.8);
+  --vidro-sombra: 0 0 0 1px rgb(16 40 26 / 0.08), inset 0 1px 0 rgb(255 255 255 / 0.9), 0 18px 40px -18px rgb(16 40 26 / 0.35);
+  --vidro-desfoque: blur(18px) saturate(1.7);
+  --lat-vidro: linear-gradient(180deg, rgb(20 53 31 / 0.965) 0%, rgb(10 29 17 / 0.94) 100%); /* mais claro que isso e o nome do painel perde contraste */
+
+  /* esqueleto: o osso e o brilho que passa por ele */
+  --osso: #e1e9e4;
+  --osso-luz: rgb(255 255 255 / 0.85);
+
+  /* mapa da abertura (lidas pelo cena.js; so #rrggbb) */
+  --cena-tom-1: #25804a;
+  --cena-tom-2: #3f9c65;
+  --cena-tom-3: #63b783;
+  --cena-tom-4: #8ccfa3;
+  --cena-tom-5: #1c6c3c;
+  --cena-vazio: #f4f9f5;
+  --cena-luz: #b4f5c6;
+  --cena-anel: #25804a;
+  --cena-folha: #ffffff;
+  --cena-fio: #c3cfc7;
+  --cena-texto: #5b6a60;
+
+  /* medidas da moldura: a lateral e o topo flutuam a 12px das bordas */
+  --lat-w: 236px;
+  --lat-total: 248px;
+  --topo-total: 72px;
 
   /* tipografia, cantos e curvas */
   --font: "Plus Jakarta Sans Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
@@ -105,6 +140,8 @@
   --r-2xl: 20px;
   --ease: cubic-bezier(0.25, 1, 0.5, 1);
   --ease-hover: cubic-bezier(0.25, 1, 0.33, 1);
+  --ease-move: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-gaveta: cubic-bezier(0.32, 0.72, 0, 1);
 
   /* icones usados em pseudo-elementos (mascara: so o desenho importa) */
   --ico-check: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23000' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M20 6 9 17l-5-5'/%3E%3C/svg%3E");
@@ -175,7 +212,31 @@
   --grad: linear-gradient(90deg, #2f9e5a 0%, #6fdc8c 100%);
   --mancha-1: rgb(58 168 106 / 0.17);
   --mancha-2: rgb(111 220 140 / 0.07);
-  --luz: rgb(111 220 140 / 0.1);
+  --luz: rgb(111 220 140 / 0.11);
+  --luz-borda: rgb(111 220 140 / 0.9);
+
+  --vidro: rgb(17 27 21 / 0.62);
+  --vidro-topo: rgb(14 22 17 / 0.74);
+  --vidro-cheio: #121a15;
+  --vidro-borda: rgb(255 255 255 / 0.1);
+  --vidro-sombra: inset 0 1px 0 rgb(255 255 255 / 0.08), 0 22px 48px -18px rgb(0 0 0 / 0.85);
+  --vidro-desfoque: blur(18px) saturate(1.5);
+  --lat-vidro: linear-gradient(180deg, rgb(18 46 28 / 0.72) 0%, rgb(9 24 14 / 0.8) 100%);
+
+  --osso: #1a241e;
+  --osso-luz: rgb(255 255 255 / 0.07);
+
+  --cena-tom-1: #2f9e5a;
+  --cena-tom-2: #237a46;
+  --cena-tom-3: #3fb56c;
+  --cena-tom-4: #1c6439;
+  --cena-tom-5: #174f2e;
+  --cena-vazio: #22322a;
+  --cena-luz: #b9fbcb;
+  --cena-anel: #6fdc8c;
+  --cena-folha: #111914;
+  --cena-fio: #2c3b32;
+  --cena-texto: #8c9b91;
 
   --seta-select: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%238c9b91' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
 }
@@ -186,7 +247,9 @@
 /* o atributo hidden manda sempre (antes, o display:flex de uma classe ganhava dele) */
 [hidden] { display: none !important; }
 
-html { -webkit-text-size-adjust: 100%; scroll-padding-top: 96px; }
+/* barra de rolagem sempre presente: a pagina nao anda 10px para o lado entre uma secao comprida e uma
+   curta (e o Safari fecha a aba na transicao de tela quando ha animacao por rolagem e nada para rolar) */
+html { -webkit-text-size-adjust: 100%; scroll-padding-top: 104px; overflow-y: scroll; }
 body {
   margin: 0;
   background: var(--bg);
@@ -197,7 +260,11 @@ body {
   letter-spacing: -0.01em;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  -webkit-tap-highlight-color: transparent;
 }
+button, a, label, summary, input, select { touch-action: manipulation; }
+input, textarea { caret-color: var(--primary); }
+#conteudo:focus { outline: none; }
 h1, h2, h3, h4 { margin: 0; letter-spacing: -0.02em; }
 p { margin: 0; }
 b, strong { font-weight: 650; }
@@ -248,49 +315,71 @@ code { padding: 1px 6px; border-radius: 6px; background: var(--surface-3); color
 @keyframes respira { from { opacity: 0.45; } to { opacity: 1; } }
 @keyframes cresce { from { transform: translate3d(-100%, 0, 0); } }
 @keyframes pulo { 35% { transform: scale(1.07); } }
+@keyframes varre { to { transform: translate3d(100%, 0, 0); } }
+/* paralaxe: presa a rolagem (animation-timeline) */
+@keyframes afasta { to { translate: 0 var(--afasta, -20vh); } }
 
 /* ---------- 5. Estrutura ---------- */
 /* manchas em deriva atras do conteudo (as do login do Vmail, em verde) */
 .fundo { position: fixed; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }
-.fundo i { position: absolute; border-radius: 50%; animation: deriva 16s ease-in-out infinite alternate; }
-.fundo i:nth-child(1) { top: -22rem; right: -12rem; width: 44rem; height: 44rem; background: radial-gradient(closest-side, var(--mancha-1), transparent); }
-.fundo i:nth-child(2) { bottom: -22rem; left: 12rem; width: 38rem; height: 38rem; background: radial-gradient(closest-side, var(--mancha-2), transparent); animation-delay: -8s; }
+.fundo i { position: absolute; border-radius: 50%; }
+.fundo i:nth-child(1) { --afasta: -26vh; top: -22rem; right: -12rem; width: 48rem; height: 48rem; background: radial-gradient(closest-side, var(--mancha-1), transparent); }
+.fundo i:nth-child(2) { --afasta: -52vh; bottom: -26rem; left: 6rem; width: 44rem; height: 44rem; background: radial-gradient(closest-side, var(--mancha-2), transparent); }
+.fundo i:nth-child(3) { --afasta: 30vh; top: -8rem; left: -14rem; width: 36rem; height: 36rem; background: radial-gradient(closest-side, var(--mancha-1), transparent); }
+/* o fundo anda mais devagar que o conteudo, cada mancha na sua velocidade */
+@supports (animation-timeline: scroll()) {
+  .fundo i { animation: afasta linear both; animation-timeline: scroll(root block); }
+}
 
 .app { position: relative; z-index: 1; display: flex; min-height: 100vh; min-height: 100dvh; }
 .conteudo { display: flex; flex: 1; flex-direction: column; min-width: 0; }
-main { display: flex; flex-direction: column; gap: 20px; width: 100%; max-width: 1360px; margin: 0 auto; padding: 8px 32px 64px; }
+main { display: flex; flex-direction: column; gap: 20px; width: 100%; max-width: 1360px; margin: 0 auto; padding: 20px 32px 64px; }
+
+/* vidro: superficie translucida sobre fundo colorido, com fio de luz na borda de cima */
+.vidro {
+  border: 1px solid var(--vidro-borda);
+  background: var(--vidro);
+  box-shadow: var(--vidro-sombra);
+  -webkit-backdrop-filter: var(--vidro-desfoque);
+  backdrop-filter: var(--vidro-desfoque);
+}
 
 /* uma secao por vez; os blocos entram em cascata a cada troca */
 .vista { display: flex; flex-direction: column; gap: 20px; }
-.vista > * { animation: entra 0.7s var(--ease) backwards; }
-.vista > :nth-child(2) { animation-delay: 70ms; }
-.vista > :nth-child(3) { animation-delay: 140ms; }
-.vista > :nth-child(4) { animation-delay: 210ms; }
-.vista > :nth-child(5) { animation-delay: 280ms; }
-.vista > :nth-child(n + 6) { animation-delay: 350ms; }
+.vista > * { animation: entra 0.55s var(--ease) backwards; }
+.vista > :nth-child(2) { animation-delay: 50ms; }
+.vista > :nth-child(3) { animation-delay: 90ms; }
+.vista > :nth-child(n + 4) { animation-delay: 130ms; }
 .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; align-items: start; }
 .vista > .grid-2 { animation: none; }
-.grid-2 > * { animation: entra 0.7s var(--ease) backwards; }
-.grid-2 > :nth-child(2) { animation-delay: 90ms; }
+.grid-2 > * { animation: entra 0.55s var(--ease) backwards; }
+.grid-2 > :nth-child(2) { animation-delay: 60ms; }
 
 /* ---------- 6. Lateral ---------- */
+/* menu de vidro verde, solto das bordas: na abertura o mapa passa por tras dele */
 .lateral {
   position: sticky;
-  top: 0;
+  top: 12px;
   z-index: 30;
   display: flex;
   flex: none;
   flex-direction: column;
-  width: 248px;
-  height: 100vh;
-  height: 100dvh;
+  width: var(--lat-w);
+  height: calc(100vh - 24px);
+  height: calc(100dvh - 24px);
+  margin: 12px 0 12px 12px;
   overflow: hidden;
   isolation: isolate;
-  border-right: 1px solid rgb(255 255 255 / 0.06);
-  background: linear-gradient(180deg, var(--lat-bg) 0%, var(--lat-bg-2) 100%);
+  border-radius: 22px;
+  background: var(--lat-vidro);
+  box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.07), inset 0 1px 0 rgb(255 255 255 / 0.12), var(--shadow-lg);
+  -webkit-backdrop-filter: blur(20px) saturate(1.5);
+  backdrop-filter: blur(20px) saturate(1.5);
   color: var(--lat-text);
 }
-.lateral::before, .lateral::after { content: ""; position: absolute; z-index: -1; border-radius: 50%; pointer-events: none; animation: deriva 14s ease-in-out infinite alternate; }
+/* fora da abertura nada passa por tras do menu: sem desfoque, que so gastaria a placa de video */
+@media (min-width: 861px) { body:not([data-secao="inicio"]) .lateral { -webkit-backdrop-filter: none; backdrop-filter: none; } }
+.lateral::before, .lateral::after { content: ""; position: absolute; z-index: -1; border-radius: 50%; pointer-events: none; animation: deriva 14s ease-in-out 3 alternate both; }
 /* a mancha de cima passa atras do nome do painel: com mais de 0.2 o verde do nome e o
    subtitulo ficam abaixo de 4.5:1 de contraste (medido nos pixels) */
 .lateral::before { top: -13rem; left: -12rem; width: 28rem; height: 28rem; background: radial-gradient(closest-side, rgb(111 220 140 / 0.2), transparent); }
@@ -367,30 +456,38 @@ main { display: flex; flex-direction: column; gap: 20px; width: 100%; max-width:
 .pill.on::before, .pill.off::before, .pill.on::after { content: ""; position: absolute; top: 50%; left: 10px; width: 7px; height: 7px; margin-top: -3.5px; border-radius: 50%; background: currentColor; }
 .pill.on { border-color: rgb(111 220 140 / 0.4); background: rgb(111 220 140 / 0.1); color: #c8f5d4; }
 .pill.on::before, .pill.on::after { background: var(--lat-accent); }
-.pill.on::after { animation: onda 2s var(--ease) infinite; }
+.pill.on::after { animation: onda 2s var(--ease) 3; }
 .pill.off { border-color: rgb(248 81 73 / 0.5); background: rgb(248 81 73 / 0.14); color: #ffd0cc; }
 a.pill.nova { border-color: transparent; background: var(--lat-accent); color: #04130a; font-weight: 650; transition: box-shadow 0.3s var(--ease-hover); }
 a.pill.nova:hover { box-shadow: 0 8px 24px -8px rgb(111 220 140 / 0.9); }
 
 /* ---------- 7. Topo ---------- */
+/* barra de vidro solta, alinhada com os paineis; o conteudo passa borrado por baixo */
 header.topo {
   position: sticky;
-  top: 0;
+  top: 12px;
   z-index: 20;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px 20px;
-  min-height: 76px;
-  padding: 14px 32px;
-  background: rgb(242 245 243 / 0.82);
-  background: color-mix(in srgb, var(--bg) 80%, transparent);
-  -webkit-backdrop-filter: saturate(1.5) blur(14px);
-  backdrop-filter: saturate(1.5) blur(14px);
+  width: calc(100% - 64px);
+  max-width: 1296px;
+  min-height: 60px;
+  margin: 12px auto 0;
+  padding: 9px 13px 9px 21px;
+  border-radius: 18px;
+}
+/* o vidro fica numa camada so dele: aparecer aos poucos e mudar a opacidade, nunca o desfoque (que e caro) */
+header.topo::before { content: ""; position: absolute; inset: 0; z-index: -1; border: 1px solid var(--vidro-borda); border-radius: inherit; background: var(--vidro-topo); box-shadow: var(--vidro-sombra); -webkit-backdrop-filter: var(--vidro-desfoque); backdrop-filter: var(--vidro-desfoque); }
+/* no vao entre a barra e a borda da janela o conteudo some aos poucos, em vez de aparecer cortado */
+.conteudo::before { content: ""; position: fixed; top: 0; right: 0; left: var(--lat-total); z-index: 19; height: 26px; background: linear-gradient(var(--bg) 30%, transparent); pointer-events: none; }
+@supports (animation-timeline: scroll()) {
+  .conteudo::before { animation: aparece linear both; animation-timeline: scroll(root block); animation-range: 0 64px; }
 }
 .topo-titulo { min-width: 0; }
-#titulo-view { font-size: 24px; font-weight: 650; line-height: 1.2; letter-spacing: -0.035em; }
-.topo-sub { margin-top: 2px; overflow: hidden; color: var(--muted); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
+#titulo-view { font-size: 20px; font-weight: 650; line-height: 1.2; letter-spacing: -0.03em; }
+.topo-sub { margin-top: 1px; overflow: hidden; color: var(--text-2); font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
 .topo-sub:empty { display: none; }
 .header-right { display: flex; flex: none; align-items: center; gap: 16px; }
 .autorefresh { display: inline-flex; align-items: center; gap: 9px; color: var(--text-2); font-size: 13px; font-weight: 500; white-space: nowrap; cursor: pointer; }
@@ -402,6 +499,7 @@ header.topo {
 .seg input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
 .seg-b { display: grid; place-items: center; width: 34px; height: 28px; border-radius: 999px; color: var(--muted); transition: background-color 0.3s var(--ease-hover), color 0.3s var(--ease-hover), box-shadow 0.3s var(--ease-hover); }
 .seg-b .i { width: 16px; height: 16px; }
+body:not(.pronto) .seg-b { transition: none; } /* o tema guardado ja entra marcado */
 .seg label:hover .seg-b { color: var(--text); }
 .seg input:checked + .seg-b { background: var(--surface); box-shadow: var(--shadow); color: var(--primary-text); }
 .seg input:focus-visible + .seg-b { outline: 2px solid var(--ring); outline-offset: 2px; }
@@ -619,86 +717,140 @@ details.dobra > summary:hover { background: var(--surface-2); color: var(--text)
 @media (max-width: 640px) { #col-form .campo.estreito { flex: 1 1 84px; } }
 
 /* ---------- 10. Cartoes do painel ---------- */
-.cards { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 16px; }
+/* blocos de tamanhos diferentes: "Coleta agora" vale por quatro, "Ultimas 24 horas" fecha a grade */
+.cards { position: relative; display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 14px; }
 .vista > .cards { animation: none; }
-.cards > * { animation: entra 0.7s var(--ease) backwards; }
-.cards > :nth-child(2) { animation-delay: 60ms; }
-.cards > :nth-child(3) { animation-delay: 120ms; }
-.cards > :nth-child(4) { animation-delay: 180ms; }
-.cards > :nth-child(5) { animation-delay: 240ms; }
-.cards > :nth-child(6) { animation-delay: 300ms; }
+.cards > * { animation: entra 0.55s var(--ease) backwards; }
+.cards > :nth-child(2) { animation-delay: 35ms; }
+.cards > :nth-child(3) { animation-delay: 75ms; }
+.cards > :nth-child(4) { animation-delay: 60ms; }
+.cards > :nth-child(5) { animation-delay: 105ms; }
+.cards > :nth-child(6) { animation-delay: 140ms; }
 .card {
   position: relative;
   display: flex;
-  grid-column: span 4;
+  grid-column: span 3;
+  flex-direction: column;
   align-items: flex-start;
-  gap: 14px;
   min-width: 0;
-  padding: 18px;
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  background: var(--surface);
+  min-height: 136px;
+  padding: 16px 18px 18px;
+  border-radius: 18px;
   box-shadow: var(--shadow);
-  transition: transform 0.5s var(--ease-hover), box-shadow 0.5s var(--ease-hover), border-color 0.3s;
+  transition: box-shadow 0.4s var(--ease-hover);
 }
-.card:hover { border-color: var(--border-strong); box-shadow: var(--shadow-md); transform: translate3d(0, -2px, 0); }
-/* luz que acompanha o ponteiro: o app.js grava --mx e --my; aqui so transform e opacity */
-@media (hover: hover) and (pointer: fine) {
-  .card { overflow: hidden; }
-  .card > * { position: relative; z-index: 1; }
-  .card::after { content: ""; position: absolute; top: -140px; left: -140px; width: 280px; height: 280px; border-radius: 50%; background: radial-gradient(closest-side, var(--luz), transparent); opacity: 0; transform: translate3d(var(--mx, 0px), var(--my, 0px), 0); transition: opacity 0.5s var(--ease-hover); pointer-events: none; }
-  .card:hover::after { opacity: 1; }
-}
-.card-ico { display: grid; flex: none; place-items: center; width: 44px; height: 44px; border-radius: 13px; }
-.card-ico .i { width: 22px; height: 22px; }
+.card:hover { box-shadow: var(--shadow-md); }
+.card-topo { display: flex; align-items: center; gap: 10px; margin-bottom: auto; padding-bottom: 14px; }
+.card-ico { display: grid; flex: none; place-items: center; width: 34px; height: 34px; border-radius: 10px; }
+.card-ico .i { width: 18px; height: 18px; }
 .t-verde { background: var(--primary-soft); color: var(--primary-text); }
 .t-agua { background: var(--teal-soft); color: var(--teal-text); }
 .t-azul { background: var(--info-soft); color: var(--info-text); }
 .t-laranja { background: var(--warning-soft); color: var(--warning-text); }
-.card-txt { display: flex; flex: 1; flex-direction: column; align-items: flex-start; gap: 2px; min-width: 0; }
-.card-label { color: var(--muted); font-size: 12px; font-weight: 650; letter-spacing: 0.05em; text-transform: uppercase; }
-.card-value { max-width: 100%; text-wrap: balance; font-size: 28px; font-weight: 700; line-height: 1.15; letter-spacing: -0.035em; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
-.card-value.small { font-size: 19px; font-weight: 650; line-height: 1.3; letter-spacing: -0.025em; }
-.card-sub { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; color: var(--muted); font-size: 13px; }
+.card-label { color: var(--text-2); font-size: 13px; font-weight: 600; line-height: 1.25; }
+.card-value { max-width: 100%; font-size: 32px; font-weight: 700; line-height: 1.1; letter-spacing: -0.04em; overflow-wrap: anywhere; }
+.card-value.small { font-size: 20px; font-weight: 650; line-height: 1.25; letter-spacing: -0.028em; text-wrap: balance; }
+.card-sub { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; margin-top: 3px; color: var(--muted); font-size: 13px; }
 .card-sub:empty { display: none; }
 .card-sub a { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; }
 .card-sub a .i { width: 13px; height: 13px; }
 .card .mini { margin-top: 10px; }
 /* numero que mudou numa recarga da um pulinho (classe posta pelo app.js) */
-.card-value.mudou { transform-origin: left center; animation: pulo 0.5s var(--ease); }
-/* enquanto a primeira resposta nao chega: blocos no lugar dos numeros */
-body:not(.pronto) .card-value { min-width: 4.5ch; border-radius: 8px; background: var(--surface-3); color: transparent; animation: respira 0.9s ease-in-out infinite alternate; }
+.card-value.mudou { transform-origin: left center; animation: pulo 0.4s var(--ease); }
+/* enquanto a primeira resposta nao chega: ossos no lugar dos numeros */
+body:not(.pronto) .card-value { position: relative; min-width: 3.4ch; border-radius: 8px; background: var(--osso); color: transparent; overflow: hidden; }
+body:not(.pronto) .card-value.small { min-width: 9ch; }
+body:not(.pronto) .card-value::after { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 25%, var(--osso-luz) 50%, transparent 75%); transform: translate3d(-100%, 0, 0); animation: varre 1.5s ease-in-out infinite; }
 /* falhas a tratar: o cartao muda de tom */
-.card.tem-falha { border-color: rgb(207 34 46 / 0.35); border-color: color-mix(in srgb, var(--danger) 38%, var(--border)); }
+.card.tem-falha { --fio: rgb(207 34 46 / 0.4); }
 .card.tem-falha .card-ico { background: var(--danger-soft); color: var(--danger-text); }
 .card.tem-falha .card-value { color: var(--danger-text); }
 
+/* luz nos blocos: o efeitos.js grava em cada um onde esta o ponteiro (--x, --y) e quanto ele acende
+   (--forca, 0 a 1); a borda dos vizinhos tambem acende quando o ponteiro chega perto. Tudo no proprio
+   fundo, de cima para baixo: brilho de dentro, fundo, brilho da borda, fio da borda, fundo sob o fio.
+   Registradas sem heranca: mexer nelas nao recalcula o que esta dentro do bloco */
+@property --x { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --y { syntax: "<length>"; inherits: false; initial-value: 0px; }
+@property --forca { syntax: "<number>"; inherits: false; initial-value: 0; }
+[data-luz] > * {
+  --fundo: linear-gradient(var(--surface), var(--surface));
+  --fio: var(--border);
+  border: 1px solid transparent;
+  background:
+    radial-gradient(calc(var(--forca, 0) * 230px) circle at var(--x, 0) var(--y, 0), var(--luz), transparent) padding-box,
+    var(--fundo) padding-box,
+    radial-gradient(calc(var(--forca, 0) * 190px) circle at var(--x, 0) var(--y, 0), var(--luz-borda), transparent) border-box,
+    linear-gradient(var(--fio), var(--fio)) border-box,
+    var(--fundo) border-box;
+}
+
 /* destaque "Coleta agora": painel da marca, escuro nos dois temas */
 .card-agora {
+  --luz: rgb(111 220 140 / 0.16);
+  --luz-borda: rgb(111 220 140 / 0.95);
   grid-column: span 6;
-  align-items: stretch;
-  overflow: hidden;
+  grid-row: span 2;
+  padding: 20px 22px 22px;
   isolation: isolate;
-  border-color: rgb(255 255 255 / 0.08);
-  background: linear-gradient(135deg, var(--lat-bg) 0%, var(--lat-bg-2) 100%);
   color: var(--lat-text);
 }
-.card-agora { --luz: rgb(111 220 140 / 0.2); }
-.card-agora:hover { border-color: rgb(111 220 140 / 0.35); }
-.card-agora::before { content: ""; position: absolute; top: -9rem; right: -7rem; z-index: -1; width: 22rem; height: 22rem; border-radius: 50%; background: radial-gradient(closest-side, rgb(111 220 140 / 0.3), transparent); pointer-events: none; animation: deriva 14s ease-in-out infinite alternate; }
+[data-luz] > .card-agora { --fio: rgb(255 255 255 / 0.08); --fundo: linear-gradient(135deg, var(--lat-bg) 0%, var(--lat-bg-2) 100%); }
+/* favo de hexagonos (a forma da marca): some no escuro e acende em volta do ponteiro */
+.favo { position: absolute; inset: 0; z-index: -1; overflow: hidden; border-radius: 17px; }
+.favo, .favo::after { --x: inherit; --y: inherit; --forca: inherit; }
+.favo::before { content: ""; position: absolute; top: -9rem; right: -7rem; width: 26rem; height: 26rem; border-radius: 50%; background: radial-gradient(closest-side, rgb(111 220 140 / 0.3), transparent); animation: deriva 14s ease-in-out 3 alternate both; }
+.favo::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='55.426' height='96' viewBox='0 0 55.426 96' fill='none' stroke='%236fdc8c' stroke-opacity='.6' stroke-width='1.1'%3E%3Cpath d='M0 16 27.713 0 55.426 16V48L27.713 64 0 48ZM27.713 64V96'/%3E%3C/svg%3E") 0 0 / 55.426px 96px;
+  -webkit-mask: radial-gradient(70% 90% at 92% 8%, rgb(0 0 0 / 0.55), transparent 75%), radial-gradient(calc(var(--forca, 0) * 230px) circle at var(--x, 0) var(--y, 0), #000, transparent);
+  mask: radial-gradient(70% 90% at 92% 8%, rgb(0 0 0 / 0.55), transparent 75%), radial-gradient(calc(var(--forca, 0) * 230px) circle at var(--x, 0) var(--y, 0), #000, transparent);
+}
 .card-agora .card-ico { position: relative; background: rgb(111 220 140 / 0.14); color: var(--lat-accent); }
 .card-agora .card-label { color: var(--lat-muted); }
-.card-agora .card-value { color: #fff; }
-.card-agora .card-sub { color: #cfe5d6; }
-body:not(.pronto) .card-agora .card-value { background: rgb(255 255 255 / 0.12); color: transparent; }
-.card-agora .bar { flex: none; width: 100%; margin-top: 12px; background: rgb(255 255 255 / 0.13); }
+.card-agora .card-txt { width: 100%; }
+body:not(.pronto) .card-agora .card-value { display: block; width: 12ch; }
+.card-agora .card-value { color: #fff; font-size: 26px; }
+.card-agora .card-sub { color: #cfe5d6; font-size: 14px; }
+body:not(.pronto) .card-agora .card-value { --osso-luz: rgb(255 255 255 / 0.12); background: rgb(255 255 255 / 0.12); color: transparent; }
+.card-agora .bar { flex: none; width: 100%; margin-top: 14px; background: rgb(255 255 255 / 0.13); }
 .card-agora .bar-fill { background: linear-gradient(90deg, #3aa86a 0%, #6fdc8c 100%); }
-.card-agora .card-acao { display: flex; flex: none; align-items: flex-end; }
+.card-agora .card-acao { margin-top: 18px; }
 /* coleta em andamento: o icone pulsa */
 .card-agora.rodando .card-ico::after { content: ""; position: absolute; inset: 0; border: 2px solid var(--lat-accent); border-radius: inherit; animation: onda 1.8s var(--ease) infinite; }
-.card-agora .card-value.ok { display: flex; align-items: flex-start; gap: 8px; }
-.card-agora .card-value.ok::before { content: ""; flex: none; width: 20px; height: 20px; margin-top: 3px; background: var(--lat-accent); -webkit-mask: var(--ico-check) center / contain no-repeat; mask: var(--ico-check) center / contain no-repeat; }
-.cards > .card:nth-child(2), .cards > .card:nth-child(3) { grid-column: span 3; }
+.card-agora .card-value.ok { display: flex; align-items: flex-start; gap: 10px; }
+.card-agora .card-value.ok::before { content: ""; flex: none; width: 24px; height: 24px; margin-top: 4px; background: var(--lat-accent); -webkit-mask: var(--ico-check) center / contain no-repeat; mask: var(--ico-check) center / contain no-repeat; }
+
+/* ultimas tarefas em barras: uma por tarefa, a mais nova a direita */
+.card-ritmo { flex-direction: row; grid-column: 1 / -1; align-items: stretch; gap: 28px; min-height: 0; }
+.ritmo-txt { display: flex; flex: 0 0 218px; flex-direction: column; align-items: flex-start; }
+.ritmo-grafico { display: flex; flex: 1; flex-direction: column; gap: 8px; min-width: 0; }
+.ritmo-cab { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 20px; }
+.ritmo-legenda { color: var(--muted); font-size: 13px; }
+/* legenda de cores: a forma da marca na cor, e o nome ao lado */
+.legenda { display: flex; flex-wrap: wrap; gap: 2px 14px; color: var(--text-2); font-size: 13px; }
+.legenda:empty { display: none; }
+.legenda > span:not(.osso) { display: inline-flex; align-items: center; gap: 5px; }
+.legenda > span:not(.osso)::before { content: ""; width: 9px; height: 10px; margin-right: 1px; background: var(--c, var(--field-border)); clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%); }
+.legenda .ok { --c: var(--primary); }
+.legenda .ruim { --c: var(--danger); }
+.legenda .sem { --c: var(--warning); }
+.legenda b { color: var(--text); font-variant-numeric: tabular-nums; }
+.ritmo { position: relative; display: flex; align-items: flex-end; height: 72px; border-bottom: 1px solid var(--border-strong); }
+/* a area sensivel e a coluna inteira; a barra fica no meio dela */
+.ritmo > i { position: relative; flex: 1 1 0; align-self: stretch; min-width: 4px; max-width: 48px; }
+.ritmo > i::before { content: ""; position: absolute; bottom: 0; left: 50%; width: min(14px, 100% - 2px); height: max(3px, calc(var(--a) * 100%)); translate: -50% 0; border-radius: 4px 4px 0 0; background: var(--primary); transition: background-color 0.2s; }
+.ritmo > i.nada::before { background: var(--border-strong); }
+.ritmo > i.falha::before { background: var(--danger); }
+.ritmo > i.andando::before { background: var(--warning); animation: pisca 1.2s ease-in-out infinite; }
+.ritmo > i:hover::before { background: var(--text); }
+.entrando .ritmo > i::before { transform-origin: bottom; animation: sobe 0.5s var(--ease) backwards; animation-delay: calc(var(--i) * 9ms); }
+@keyframes sobe { from { transform: scaleY(0.02); } }
+.ritmo-dica { position: absolute; bottom: calc(100% + 6px); left: 0; z-index: 3; padding: 7px 11px; border-radius: 11px; color: var(--text); font-size: 12.5px; font-weight: 500; white-space: nowrap; opacity: 0; transition: opacity 0.15s; pointer-events: none; }
+.ritmo-dica.visivel { opacity: 1; }
+.ritmo-dica b { margin-right: 6px; }
 
 /* numeros tecnicos, recolhidos por padrao */
 details.tecnico { color: var(--muted); font-size: 13px; }
@@ -746,7 +898,7 @@ details.tecnico > summary:hover { background: var(--surface-3); color: var(--tex
 
 /* lista de dados da atualizacao automatica */
 .auto-grupo + .auto-grupo { margin-top: 18px; }
-.auto-grupo h4 { margin-bottom: 8px; color: var(--muted); font-size: 12px; font-weight: 650; letter-spacing: 0.05em; text-transform: uppercase; }
+.auto-grupo h4 { margin-bottom: 8px; color: var(--text-2); font-size: 13px; font-weight: 600; }
 .auto-itens { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 8px; }
 .auto-item { display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 44px; padding: 4px 6px 4px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); cursor: pointer; transition: background-color 0.25s var(--ease-hover), border-color 0.25s var(--ease-hover); }
 .auto-item:hover { border-color: var(--border-strong); background: var(--surface-2); }
@@ -777,7 +929,7 @@ ol.passos li::before { content: counter(passo); position: absolute; top: -1px; l
     linear-gradient(270deg, var(--sombra-rolagem), transparent) right center / 14px 100% no-repeat scroll;
 }
 table { width: 100%; border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabular-nums; }
-th { padding: 10px 14px; border-bottom: 1px solid var(--border); background: rgb(241 245 242 / 0.7); background: color-mix(in srgb, var(--surface-2) 70%, transparent); color: var(--muted); font-size: 11.5px; font-weight: 650; letter-spacing: 0.05em; text-align: left; text-transform: uppercase; white-space: nowrap; }
+th { padding: 10px 14px; border-bottom: 1px solid var(--border); background: rgb(241 245 242 / 0.7); background: color-mix(in srgb, var(--surface-2) 70%, transparent); color: var(--muted); font-size: 12.5px; font-weight: 600; text-align: left; white-space: nowrap; }
 td { height: 50px; padding: 10px 14px; border-bottom: 1px solid var(--border); vertical-align: middle; }
 th:first-child, td:first-child { padding-left: 20px; }
 th:last-child, td:last-child { padding-right: 20px; }
@@ -847,8 +999,8 @@ tbody tr:has(td.empty):hover { background: transparent; }
 /* a API nao respondeu */
 td.empty.erro { color: var(--danger-text); }
 td.empty.erro::before { background: var(--danger-text); -webkit-mask-image: var(--ico-erro); mask-image: var(--ico-erro); }
-/* carregando: a marca do painel cintilando (a estrela do Vmail, aqui em hexagono) */
-.carregando::before, td.empty.carregando::before {
+/* consulta curta em andamento (avisos e teste de fonte): a marca do painel cintilando */
+.carregando::before {
   content: "";
   display: inline-block;
   width: 20px;
@@ -860,7 +1012,22 @@ td.empty.erro::before { background: var(--danger-text); -webkit-mask-image: var(
   mask: var(--ico-marca) center / contain no-repeat;
   animation: cintila 1.6s var(--ease) infinite;
 }
-td.empty.carregando::before { display: block; width: 30px; height: 30px; margin: 0 auto 10px; }
+/* esqueleto: ossos na forma do que vai chegar, com um brilho que passa (so na primeira carga).
+   .osso = uma peca (--l da a largura); .ossos = linhas de tabela, recortadas por uma mascara
+   com as barras de cada coluna. Em cada um o brilho e uma faixa que so anda (transform) */
+.osso, .ossos { position: relative; display: block; background: var(--osso); overflow: hidden; }
+.osso::after, .ossos::after { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 25%, var(--osso-luz) 50%, transparent 75%); transform: translate3d(-100%, 0, 0); animation: varre 1.5s ease-in-out infinite; }
+.osso { display: inline-block; width: var(--l, 8em); max-width: 100%; height: 0.82em; border-radius: 999px; vertical-align: -0.04em; }
+.osso.ficha { height: 32px; }
+.osso-item { width: 100%; height: 44px; border-radius: 12px; }
+td.esq { height: auto; padding: 0 !important; background: repeating-linear-gradient(transparent 0 49px, var(--border) 49px 50px); }
+tbody tr:has(td.esq):hover { background: transparent; }
+.ossos { height: 400px; -webkit-mask: var(--barras) 0 0 / 100% 50px repeat-y; mask: var(--barras) 0 0 / 100% 50px repeat-y; }
+.ossos-tarefas { --barras: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='100%25' height='50'%3E%3Crect x='1.8%25' y='19' width='7%25' height='12' rx='6'/%3E%3Crect x='11.5%25' y='19' width='11%25' height='12' rx='6'/%3E%3Crect x='25.5%25' y='14' width='9.5%25' height='22' rx='11'/%3E%3Crect x='38%25' y='21' width='18%25' height='8' rx='4'/%3E%3Crect x='60%25' y='19' width='2.6%25' height='12' rx='6'/%3E%3Crect x='66%25' y='19' width='2.6%25' height='12' rx='6'/%3E%3Crect x='72.5%25' y='19' width='2.6%25' height='12' rx='6'/%3E%3Crect x='78.5%25' y='19' width='11%25' height='12' rx='6'/%3E%3Crect x='93.5%25' y='12' width='4.8%25' height='26' rx='13'/%3E%3C/svg%3E"); }
+.ossos-fontes { --barras: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='100%25' height='50'%3E%3Crect x='1.8%25' y='19' width='7%25' height='12' rx='6'/%3E%3Crect x='11.5%25' y='14' width='6%25' height='22' rx='11'/%3E%3Crect x='20%25' y='19' width='32%25' height='12' rx='6'/%3E%3Crect x='56.5%25' y='19' width='5%25' height='12' rx='6'/%3E%3Crect x='65%25' y='19' width='6%25' height='12' rx='6'/%3E%3Crect x='74%25' y='19' width='9%25' height='12' rx='6'/%3E%3Crect x='86%25' y='14' width='5.2%25' height='22' rx='11'/%3E%3Crect x='93%25' y='19' width='5.2%25' height='12' rx='6'/%3E%3C/svg%3E"); }
+.ossos-docs { --barras: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='100%25' height='50'%3E%3Crect x='1.8%25' y='19' width='31%25' height='12' rx='6'/%3E%3Crect x='37%25' y='14' width='7%25' height='22' rx='11'/%3E%3Crect x='48.5%25' y='19' width='2%25' height='12' rx='6'/%3E%3Crect x='56%25' y='19' width='4.6%25' height='12' rx='6'/%3E%3Crect x='63.5%25' y='19' width='8%25' height='12' rx='6'/%3E%3Crect x='74%25' y='19' width='13%25' height='12' rx='6'/%3E%3Crect x='89.5%25' y='19' width='8.8%25' height='12' rx='6'/%3E%3C/svg%3E"); }
+.ossos-rel { --barras: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='100%25' height='50'%3E%3Crect x='1.8%25' y='19' width='12%25' height='12' rx='6'/%3E%3Crect x='17%25' y='19' width='9%25' height='12' rx='6'/%3E%3Crect x='28.5%25' y='19' width='13%25' height='12' rx='6'/%3E%3Crect x='46%25' y='19' width='3%25' height='12' rx='6'/%3E%3Crect x='54%25' y='19' width='3%25' height='12' rx='6'/%3E%3Crect x='61.5%25' y='19' width='3%25' height='12' rx='6'/%3E%3Crect x='69%25' y='19' width='3%25' height='12' rx='6'/%3E%3Crect x='76%25' y='19' width='3%25' height='12' rx='6'/%3E%3Crect x='82.5%25' y='19' width='5%25' height='12' rx='6'/%3E%3Crect x='90%25' y='19' width='8.2%25' height='12' rx='6'/%3E%3C/svg%3E"); }
+.ossos-previa { --barras: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='100%25' height='50'%3E%3Crect x='1.8%25' y='19' width='12%25' height='12' rx='6'/%3E%3Crect x='20%25' y='19' width='15%25' height='12' rx='6'/%3E%3Crect x='42%25' y='19' width='10%25' height='12' rx='6'/%3E%3Crect x='60%25' y='19' width='14%25' height='12' rx='6'/%3E%3Crect x='82%25' y='19' width='11%25' height='12' rx='6'/%3E%3C/svg%3E"); height: 200px; }
 
 .pagination { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding: 10px 20px; border-top: 1px solid var(--border); color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
 .pagination > span { order: -1; margin-right: auto; }
@@ -939,16 +1106,40 @@ td .barra-linha { min-width: 150px; }
 
 /* avisos rapidos, no canto */
 #toast { position: fixed; right: 20px; bottom: 20px; z-index: 80; display: flex; flex-direction: column; align-items: flex-end; gap: 10px; width: min(420px, calc(100vw - 32px)); pointer-events: none; }
-.toast { position: relative; max-width: 100%; padding: 12px 16px 12px 44px; border: 1px solid var(--border); border-radius: 14px; background: var(--surface); box-shadow: var(--shadow-lg); color: var(--text); font-size: 14px; overflow-wrap: anywhere; pointer-events: auto; cursor: pointer; animation: surge 0.24s var(--ease) backwards; }
+.toast { position: relative; max-width: 100%; padding: 12px 16px 12px 44px; border: 1px solid var(--vidro-borda); border-radius: 14px; background: var(--vidro); background: color-mix(in srgb, var(--vidro-cheio) 82%, transparent); box-shadow: var(--vidro-sombra); -webkit-backdrop-filter: var(--vidro-desfoque); backdrop-filter: var(--vidro-desfoque); color: var(--text); font-size: 14px; overflow-wrap: anywhere; pointer-events: auto; cursor: pointer; animation: surge 0.24s var(--ease) backwards; }
 .toast::before { content: ""; position: absolute; top: 13px; left: 15px; width: 19px; height: 19px; background: var(--success-text); -webkit-mask: var(--ico-check) center / contain no-repeat; mask: var(--ico-check) center / contain no-repeat; }
 .toast.error { border-color: rgb(207 34 46 / 0.3); border-color: color-mix(in srgb, var(--danger) 35%, transparent); background: var(--danger-soft); }
 .toast.error::before { background: var(--danger-text); -webkit-mask-image: var(--ico-erro); mask-image: var(--ico-erro); }
 .toast.saindo { animation: some 0.3s var(--ease) forwards; }
 
-/* ---------- 16. Janelas (confirmar e perguntar) ---------- */
-dialog.dlg { width: min(calc(100% - 32px), 460px); max-height: calc(100dvh - 32px); margin: auto; padding: 0; border: 1px solid var(--border); border-radius: var(--r-2xl); background: var(--surface); box-shadow: var(--shadow-lg); color: var(--text); overflow: hidden; }
-dialog.dlg[open] { animation: surge 0.24s var(--ease) backwards; }
-dialog.dlg::backdrop { background: rgb(0 0 0 / 0.55); -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px); animation: aparece 0.3s var(--ease); }
+/* ---------- 16. Janelas (confirmar e perguntar) e transicoes de tela ---------- */
+/* abre e fecha por transicao: da para fechar no meio da abertura sem salto */
+dialog.dlg {
+  width: min(calc(100% - 32px), 460px);
+  max-height: calc(100dvh - 32px);
+  margin: auto;
+  padding: 0;
+  border: 1px solid var(--vidro-borda);
+  border-radius: var(--r-2xl);
+  background: var(--vidro-cheio);
+  background: color-mix(in srgb, var(--vidro-cheio) 88%, transparent);
+  box-shadow: var(--vidro-sombra), var(--shadow-lg);
+  -webkit-backdrop-filter: var(--vidro-desfoque);
+  backdrop-filter: var(--vidro-desfoque);
+  color: var(--text);
+  overflow: hidden;
+  overscroll-behavior: contain;
+  opacity: 0;
+  transform: translate3d(0, 8px, 0) scale(0.97);
+  transition: opacity 0.16s var(--ease), transform 0.16s var(--ease), overlay 0.16s allow-discrete, display 0.16s allow-discrete;
+}
+dialog.dlg[open] { opacity: 1; transform: none; transition-duration: 0.26s; }
+dialog.dlg::backdrop { background: rgb(6 18 11 / 0.5); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); opacity: 0; transition: opacity 0.2s var(--ease), overlay 0.2s allow-discrete, display 0.2s allow-discrete; }
+dialog.dlg[open]::backdrop { opacity: 1; }
+@starting-style {
+  dialog.dlg[open] { opacity: 0; transform: translate3d(0, 8px, 0) scale(0.97); }
+  dialog.dlg[open]::backdrop { opacity: 0; }
+}
 .dlg form { display: flex; flex-direction: column; max-height: calc(100dvh - 34px); }
 .dlg-cab { display: flex; align-items: flex-start; gap: 14px; min-height: 0; padding: 22px 22px 18px; overflow-y: auto; }
 .dlg-ico { display: grid; flex: none; place-items: center; width: 40px; height: 40px; border-radius: 12px; background: var(--primary-soft); color: var(--primary-text); }
@@ -961,16 +1152,31 @@ dialog.dlg::backdrop { background: rgb(0 0 0 / 0.55); -webkit-backdrop-filter: b
 .dlg-campo input { width: 100%; height: 40px; }
 .dlg-rodape { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; gap: 8px; padding: 12px 22px; border-top: 1px solid var(--border); background: rgb(241 245 242 / 0.5); background: color-mix(in srgb, var(--surface-2) 55%, transparent); }
 
-/* troca de tema: a pagina inteira se funde (onde o navegador sabe fazer) */
-::view-transition-old(root), ::view-transition-new(root) { animation-duration: 0.35s; animation-timing-function: var(--ease); }
+/* transicoes de tela (funcao transforma do app.js); data-troca diz qual esta em curso.
+   O desenho da transicao nao segura cliques: o que esta embaixo continua clicavel */
+::view-transition { pointer-events: none; }
+::view-transition-old(root), ::view-transition-new(root) { animation-duration: 0.17s; animation-timing-function: linear; }
+/* tema: o novo se abre em circulo por cima do antigo (o recorte e animado pelo app.js) */
+html[data-troca="tema"]::view-transition-old(root), html[data-troca="tema"]::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
+/* bloco que vira secao (ou lista): uma caixa cheia que cresce; o conteudo antigo sai, o novo entra, nenhum estica */
+::view-transition-group(abre-bloco) { border-radius: 18px; background: var(--surface); overflow: clip; animation-duration: 0.4s; animation-timing-function: var(--ease-gaveta); }
+::view-transition-old(abre-bloco), ::view-transition-new(abre-bloco) { width: 100%; height: 100%; object-fit: none; object-position: left top; mix-blend-mode: normal; }
+::view-transition-old(abre-bloco) { animation: apaga 0.12s linear both; }
+::view-transition-new(abre-bloco) { animation: aparece 0.22s 0.08s linear both; }
+@keyframes apaga { to { opacity: 0; } }
+/* menu e topo ficam na frente do bloco que cresce */
+html[data-troca="bloco"] .lateral { view-transition-name: menu; }
+html[data-troca="bloco"] header.topo { view-transition-name: topo; }
+::view-transition-old(topo), ::view-transition-new(topo), ::view-transition-old(menu), ::view-transition-new(menu) { animation-duration: 0.17s; animation-timing-function: linear; }
+html[data-troca="bloco"] .vista > *, html[data-troca="bloco"] .cards > *, html[data-troca="bloco"] .grid-2 > * { animation: none; }
 
 /* ---------- 17. Telas menores ---------- */
 /* notebooks (1366 e 1280 de largura): lateral e respiros um pouco menores, para as tabelas
    caberem no painel sem rolar para o lado. A primeira e a ultima coluna mantem os 20px,
    alinhadas com o cabecalho do painel */
 @media (max-width: 1400px) and (min-width: 861px) {
-  .lateral { width: 224px; }
-  header.topo { padding-right: 24px; padding-left: 24px; }
+  :root { --lat-w: 212px; --lat-total: 224px; }
+  header.topo { width: calc(100% - 48px); }
   main { padding-right: 24px; padding-left: 24px; }
   :is(th, td):not(:first-child) { padding-left: 10px; }
   :is(th, td):not(:last-child) { padding-right: 10px; }
@@ -982,19 +1188,21 @@ dialog.dlg::backdrop { background: rgb(0 0 0 / 0.55); -webkit-backdrop-filter: b
 
 @media (max-width: 1240px) {
   .card { grid-column: span 6; }
-  .card-agora { grid-column: span 12; }
-  .cards > .card:nth-child(2), .cards > .card:nth-child(3) { grid-column: span 6; }
+  .card-agora { grid-column: 1 / -1; grid-row: auto; min-height: 210px; }
+  .card-ritmo { grid-column: 1 / -1; }
   .grid-2 { grid-template-columns: minmax(0, 1fr); }
 }
 
 @media (max-width: 860px) {
-  html { scroll-padding-top: 120px; }
+  :root { --lat-total: 0px; --topo-total: 0px; }
+  html { scroll-padding-top: 130px; }
   .app { flex-direction: column; }
   /* a lateral vira uma faixa no topo, com o menu correndo para o lado */
-  .lateral { flex-direction: row; flex-wrap: wrap; align-items: center; width: 100%; height: auto; border-right: 0; border-bottom: 1px solid rgb(255 255 255 / 0.08); }
+  .lateral { top: 0; flex-direction: row; flex-wrap: wrap; align-items: center; width: 100%; height: auto; margin: 0; border-radius: 0 0 20px 20px; }
   .brand { flex: 1; min-width: 0; padding: 10px 14px; }
   .logo { width: 34px; height: 34px; border-radius: 11px; }
   .logo svg { width: 20px; height: 20px; }
+  .brand > div { min-width: 0; }
   .brand h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .brand h1 b { display: inline; }
   .brand-sub { display: none; }
@@ -1005,7 +1213,9 @@ dialog.dlg::backdrop { background: rgb(0 0 0 / 0.55); -webkit-backdrop-filter: b
   .menu::before, .menu::after { display: none; }
   .menu button.ativo { background: rgb(111 220 140 / 0.2); }
   .menu button:hover .i { transform: none; }
-  header.topo { position: static; min-height: 0; padding: 16px 16px 4px; background: transparent; -webkit-backdrop-filter: none; backdrop-filter: none; }
+  header.topo { position: static; width: 100%; min-height: 0; margin: 0; padding: 16px 16px 4px; }
+  header.topo::before { display: none; }
+  .conteudo::before { display: none; }
   main { padding: 12px 16px 48px; }
 }
 
@@ -1015,9 +1225,14 @@ dialog.dlg::backdrop { background: rgb(0 0 0 / 0.55); -webkit-backdrop-filter: b
   .topo-sub { white-space: normal; }
   header.topo { flex-wrap: wrap; }
   .autorefresh small { display: none; }
-  .card, .card-agora, .cards > .card:nth-child(2), .cards > .card:nth-child(3) { grid-column: span 12; }
-  .card-agora { flex-wrap: wrap; }
-  .card-agora .card-acao { flex: 0 0 100%; }
+  .card { min-height: 124px; padding: 14px 14px 16px; }
+  .card-value { font-size: 28px; }
+  .card-value.small { font-size: 17px; }
+  .card-agora { padding: 18px; }
+  .card-agora .card-value { font-size: 22px; }
+  .card-agora .card-acao { width: 100%; }
+  .card-ritmo { flex-direction: column; gap: 16px; }
+  .ritmo-txt { flex: none; }
   .cta { width: 100%; justify-content: flex-start; }
   .panel-header, .sub-cab, .barra-filtros { padding: 14px 16px; }
   .barra-salvar { flex-wrap: nowrap; padding: 10px 16px; }
@@ -1037,7 +1252,29 @@ dialog.dlg::backdrop { background: rgb(0 0 0 / 0.55); -webkit-backdrop-filter: b
   #toast { right: 16px; bottom: 16px; }
 }
 
-/* ---------- 18. Movimento reduzido ---------- */
+@media (max-width: 380px) {
+  /* so cabe a parte principal do nome; o leitor de tela continua lendo inteiro */
+  .brand h1 { font-size: 0; }
+  .brand h1 b { font-size: 15px; }
+}
+
+/* ---------- 18. Movimento e transparencia reduzidos ---------- */
+/* "atualizar sozinho" desligado: nada mais se mexe sozinho na tela */
+body:has(#autorefresh:not(:checked)) :is(.lateral, .favo, .sinal, .badge, .bar-fill, .card-ico, .ritmo > i)::before,
+body:has(#autorefresh:not(:checked)) :is(.lateral, .favo, .sinal, .badge, .bar-fill, .card-ico, .ritmo > i)::after { animation-play-state: paused; }
+/* sem desfoque (navegador antigo) ou quem pede menos transparencia: superficies cheias */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  :root { --vidro: var(--vidro-cheio); --vidro-topo: var(--vidro-cheio); --lat-vidro: linear-gradient(180deg, var(--lat-bg) 0%, var(--lat-bg-2) 100%); }
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root, :root[data-tema="escuro"] { --vidro: var(--vidro-cheio); --vidro-topo: var(--vidro-cheio); --vidro-desfoque: none; --lat-vidro: linear-gradient(180deg, var(--lat-bg) 0%, var(--lat-bg-2) 100%); }
+}
+/* computador que nao acompanha (o efeitos.js mede os quadros e poe a classe): saem desfoque, sombra larga,
+   manchas e favo. Cores, bordas e leiaute ficam iguais */
+:root.leve { --vidro: var(--vidro-cheio); --vidro-topo: var(--vidro-cheio); --vidro-desfoque: none; --vidro-sombra: 0 0 0 1px var(--border); --shadow: none; --shadow-md: none; --shadow-lg: 0 0 0 1px var(--border); --lat-vidro: linear-gradient(180deg, var(--lat-bg) 0%, var(--lat-bg-2) 100%); }
+.leve .lateral { -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: none; }
+.leve :is(.fundo, .favo) { display: none; }
+.leve dialog.dlg::backdrop { -webkit-backdrop-filter: none; backdrop-filter: none; }
 /* quem pede menos movimento ao sistema nao recebe animacao nem transicao */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
@@ -1048,5 +1285,6 @@ dialog.dlg::backdrop { background: rgb(0 0 0 / 0.55); -webkit-backdrop-filter: b
     scroll-behavior: auto !important;
   }
   ::view-transition-old(root), ::view-transition-new(root) { animation: none !important; }
-  .card::after { display: none; }
+  .fundo i { animation: none !important; }
+  .osso::after, .ossos::after, body:not(.pronto) .card-value::after { display: none; }
 }

@@ -40,6 +40,19 @@ const fracao = (pct) => Math.max(0, Math.min(100, Number(pct) || 0)) / 100;
 const barra = (pct, feito, vazio = false, andando = false) =>
   `<div class="barra-linha"><div class="bar"><div class="bar-fill${vazio ? " none" : feito ? " done" : andando ? " andando" : " parada"}" style="--p:${fracao(pct)}"></div></div><span class="bar-pct">${pct}%</span></div>`;
 
+// Avisa os outros arquivos do painel (inicio.js, cena.js) que chegou um dado novo. O ultimo de cada
+// nome fica guardado em painelVivo, para quem for carregado depois.
+const painelVivo = (window.painelVivo = {});
+function avisa(nome, dados) {
+  painelVivo[nome] = dados;
+  window.dispatchEvent(new CustomEvent("painel:" + nome, { detail: dados }));
+}
+// chama fn com o ultimo dado ja recebido (se houver) e a cada novo
+function escuta(nome, fn) {
+  if (nome in painelVivo) fn(painelVivo[nome]);
+  window.addEventListener("painel:" + nome, (e) => fn(e.detail));
+}
+
 async function api(path, opts) {
   const r = await fetch(API + path, opts);
   if (!r.ok) {
@@ -114,6 +127,34 @@ $("dlg-nao").addEventListener("click", () => $("dlg").close("nao"));
 // clique fora da janela (no fundo desfocado) cancela
 $("dlg").addEventListener("mousedown", (e) => { if (e.target === $("dlg")) $("dlg").close("nao"); });
 
+// ---------- Transicoes de tela ----------
+// Onde o navegador sabe (View Transitions), a tela antiga se transforma na nova em vez de trocar seca.
+// de: elemento que cresce; para: funcao que devolve, ja na tela nova, o elemento em que ele se transforma.
+// Um clique no meio do caminho nao espera: a transicao anterior e encerrada e a nova comeca.
+const menosMovimento = window.matchMedia("(prefers-reduced-motion: reduce)");
+let trocaAtual = 0;
+function transforma(muda, { de = null, para = null, tipo = "secao" } = {}) {
+  if (!document.startViewTransition || menosMovimento.matches || document.hidden) { muda(); return null; }
+  const vez = ++trocaAtual;
+  const raiz = document.documentElement;
+  if (de) de.style.viewTransitionName = "abre-bloco";
+  raiz.dataset.troca = tipo;
+  let alvo = null;
+  const t = document.startViewTransition(() => {
+    if (de) de.style.viewTransitionName = "";
+    muda();
+    alvo = de && para ? para() : null;
+    if (alvo) alvo.style.viewTransitionName = "abre-bloco";
+  });
+  t.ready.catch(() => {}); // interrompida por outra: normal
+  const limpa = () => {
+    if (alvo) alvo.style.viewTransitionName = "";
+    if (vez === trocaAtual) delete raiz.dataset.troca;
+  };
+  t.finished.then(limpa, limpa);
+  return t;
+}
+
 // ---------- Tema (automático / claro / escuro) ----------
 
 (function iniciaTema() {
@@ -126,10 +167,16 @@ $("dlg").addEventListener("mousedown", (e) => { if (e.target === $("dlg")) $("dl
   grupo.addEventListener("change", () => {
     const novo = marcado();
     try { localStorage.setItem("tema", novo); } catch (e) {}
-    // onde o navegador sabe, a troca funde a pagina inteira; senao, troca direto
-    const semMovimento = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    if (document.startViewTransition && !semMovimento) document.startViewTransition(() => aplicarTema(novo));
-    else aplicarTema(novo);
+    // o tema novo se abre em circulo a partir do botao clicado
+    const t = transforma(() => aplicarTema(novo), { tipo: "tema" });
+    if (!t) return;
+    const b = grupo.querySelector("input:checked").getBoundingClientRect();
+    const x = b.left + b.width / 2, y = b.top + b.height / 2;
+    const raio = Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y));
+    t.ready.then(() => document.documentElement.animate(
+      { clipPath: [`circle(0px at ${x}px ${y}px)`, `circle(${raio}px at ${x}px ${y}px)`] },
+      { duration: 520, easing: "cubic-bezier(0.32, 0.72, 0, 1)", pseudoElement: "::view-transition-new(root)" },
+    )).catch(() => {});
   });
   // no modo automático, acompanha a mudança do sistema operacional
   window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => {
@@ -155,6 +202,7 @@ const num = (n) => (n == null || n < 0 ? "–" : Number(n).toLocaleString("pt-BR
 async function loadOverview() {
   try {
     const r = await api("/resumo");
+    avisa("resumo", r);
     $("versao").textContent = r.versao && r.versao !== "dev" ? "v" + r.versao : "versão local";
     $("api-status").textContent = "API conectada";
     $("api-status").className = "pill on";
@@ -221,6 +269,7 @@ async function loadOverview() {
   } catch (e) {
     $("api-status").textContent = "API desconectada";
     $("api-status").className = "pill off";
+    avisa("semApi", true);
   }
   // primeira resposta (ou falha) chegou: saem os blocos de "carregando" dos cartoes
   document.body.classList.add("pronto");
@@ -322,10 +371,14 @@ function desenhaFalhas() {
 }
 
 function abreFalhas() {
-  irPara("painel");
-  $("falhas-box").hidden = false;
   loadFalhas().catch((e) => toast(e.message, true));
-  $("falhas-box").scrollIntoView({ behavior: "smooth", block: "start" });
+  // o cartao "Falhas" cresce ate virar a lista, na altura em que ela aparece
+  const jaAberta = !$("falhas-box").hidden;
+  transforma(() => {
+    irPara("painel");
+    $("falhas-box").hidden = false;
+    $("falhas-box").scrollIntoView({ behavior: "instant", block: "start" });
+  }, { de: jaAberta ? null : $("card-falhas"), para: () => $("falhas-box"), tipo: "bloco" });
 }
 
 async function refazerFalhas(corpo, descricao) {
@@ -352,7 +405,14 @@ async function descartarFalhas(corpo, pergunta) {
 }
 
 $("btn-falhas").addEventListener("click", abreFalhas);
-$("falhas-fechar").addEventListener("click", () => { $("falhas-box").hidden = true; });
+$("falhas-fechar").addEventListener("click", () => transforma(
+  () => {
+    $("falhas-box").hidden = true;
+    $("card-falhas").scrollIntoView({ behavior: "instant", block: "nearest" });
+    $("btn-falhas").focus({ preventScroll: true }); // o botao de fechar sumiu: o teclado volta para quem abriu
+  },
+  { de: $("falhas-box"), para: () => $("card-falhas"), tipo: "bloco" },
+));
 $("falhas-refazer").addEventListener("click", () => refazerFalhas({}, "falha(s)"));
 $("falhas-descartar-perm").addEventListener("click", () =>
   descartarFalhas({ so_permanentes: true }, "Descartar todos os links quebrados e arquivos que não são PDF?"));
@@ -386,6 +446,7 @@ function rotuloProfundidade(n) {
 
 async function loadSecretarias() {
   secretariasCache = await api("/secretarias");
+  avisa("fontes", secretariasCache);
   desenhaSecretarias();
 }
 
@@ -671,6 +732,7 @@ const COL_SITUACAO = {
 async function colCarregaCatalogo() {
   try {
     colCatalogo = await api("/coletas/catalogo");
+    avisa("bases", colCatalogo);
   } catch (err) {
     return; // sem catalogo o formulario segue funcionando
   }
@@ -742,7 +804,8 @@ function editarColeta(id) {
 $("col-testar").addEventListener("click", async () => {
   if (!$("col-url").value.trim()) return toast("Informe a URL", true);
   $("col-testar").disabled = true;
-  $("col-preview").innerHTML = '<p class="callout carregando">buscando a primeira página…</p>';
+  $("col-preview").innerHTML = '<p class="callout carregando">buscando a primeira página…</p>' +
+    '<div class="prev-wrap" aria-hidden="true"><i class="ossos ossos-previa"></i></div>';
   try {
     // editando: os cabecalhos chegam mascarados; a API usa os valores guardados da fonte
     const r = await api("/coletas/testar" + (colEditandoId ? `?fonte=${encodeURIComponent(colEditandoId)}` : ""), {
@@ -820,7 +883,41 @@ let jobsDados = [];
 async function loadJobs() {
   jobsDados = await api("/jobs?limit=60");
   desenhaJobs();
+  desenhaRitmo();
 }
+
+// Ultimas tarefas em barras, da mais antiga para a mais nova. A altura usa a raiz quadrada: uma tarefa
+// de milhares de arquivos nao achata as outras. Os mesmos numeros estao na tabela "Tarefas recentes".
+let ritmoLista = [];
+function desenhaRitmo() {
+  ritmoLista = jobsDados.slice(0, 36).reverse();
+  const maior = Math.max(4, ...ritmoLista.map((j) => j.pdfs_baixados_sucesso)); // tarefas de 1 arquivo nao viram barra cheia
+  const cor = (j) => (j.status === "RUNNING" ? "andando" : j.status === "FAILED" || j.pdfs_falhas > 0 ? "falha" : j.pdfs_baixados_sucesso ? "" : "nada");
+  const quantas = (c) => ritmoLista.filter((j) => cor(j) === c).length;
+  const dica = $("ritmo").querySelector(".ritmo-dica") || Object.assign(document.createElement("span"), { className: "ritmo-dica vidro" });
+  $("ritmo").innerHTML = ritmoLista.map((j, i) => `<i class="${cor(j)}" style="--a:${Math.sqrt(j.pdfs_baixados_sucesso / maior).toFixed(3)};--i:${i}"></i>`).join("");
+  $("ritmo").appendChild(dica);
+  $("ritmo-legenda").textContent = ritmoLista.length
+    ? `${ritmoLista.length === 1 ? "Última tarefa" : `Últimas ${ritmoLista.length} tarefas`}: quanto mais alta a barra, mais arquivos`
+    : "Cada tarefa vira uma barra aqui: quanto mais alta, mais arquivos";
+  $("ritmo-cores").innerHTML = quantas("falha") || quantas("andando")
+    ? [["ok", "", "sem falha"], ["ruim", "falha", "com falha"], ["sem", "andando", "em andamento"]].filter(([, c]) => quantas(c)).map(([leg, c, nome]) => `<span class="${leg}"><b>${quantas(c)}</b> ${nome}</span>`).join("")
+    : "";
+  $("ritmo-resumo").textContent = `${ritmoLista.reduce((t, j) => t + j.pdfs_baixados_sucesso, 0)} arquivos baixados por elas; os números de cada uma estão em “Tarefas recentes”.`;
+}
+$("ritmo").addEventListener("pointermove", (e) => {
+  const barra = e.target.closest("i");
+  const j = barra && ritmoLista[[...barra.parentElement.children].indexOf(barra)];
+  const dica = $("ritmo").querySelector(".ritmo-dica");
+  if (!j) return;
+  dica.textContent = "";
+  dica.append(Object.assign(document.createElement("b"), { textContent: j.secretaria }),
+    `${num(j.pdfs_baixados_sucesso)} arquivo(s)${j.pdfs_falhas ? `, ${num(j.pdfs_falhas)} falha(s)` : ""}, ${fmtHora(j.started_at)}`);
+  const sobra = $("ritmo").offsetWidth - dica.offsetWidth; // nao passa da borda direita
+  dica.style.transform = `translate3d(${Math.round(Math.min(sobra, Math.max(0, barra.offsetLeft + barra.offsetWidth / 2 - dica.offsetWidth / 2)))}px, 0, 0)`;
+  dica.classList.add("visivel");
+});
+$("ritmo").addEventListener("pointerleave", () => $("ritmo").querySelector(".ritmo-dica")?.classList.remove("visivel"));
 
 function desenhaJobs() {
   const jobs = jobsDados;
@@ -1321,12 +1418,12 @@ $("prog-tarefas-lista").addEventListener("click", async (e) => {
 // O que ja estava desenhado fica como esta (uma falha passageira nao apaga a tabela).
 function semResposta(idTbody, colunas) {
   const tb = $(idTbody);
-  if (tb.querySelector("td.carregando"))
+  if (tb.querySelector(".ossos"))
     tb.innerHTML = `<tr><td colspan="${colunas}" class="empty erro">sem resposta da API</td></tr>`;
 }
 const semSecretarias = () => {
   semResposta("secs-tbody", 8);
-  if ($("secretaria-checks").querySelector(".carregando")) $("secretaria-checks").innerHTML = '<span class="empty">sem resposta da API</span>';
+  if ($("secretaria-checks").querySelector(".osso")) $("secretaria-checks").innerHTML = '<span class="empty">sem resposta da API</span>';
 };
 
 function refreshAll() {
@@ -1372,6 +1469,7 @@ const autoGrupoDe = (slug) => (AUTO_GRUPOS.find(([prefixo]) => slug.startsWith(p
 async function loadAuto() {
   try {
     const c = await api("/dados-automaticos");
+    avisa("auto", c);
     $("auto-freq").value = c.frequencia;
     $("auto-hora").value = c.hora;
     $("auto-ativa").checked = !!c.ativa;
@@ -1428,6 +1526,7 @@ loadAuto();
 async function loadAviso() {
   try {
     const c = await api("/notificacoes");
+    avisa("email", c);
     $("aviso-dest").value = (c.destinatarios || []).join(", ");
     $("aviso-url").value = c.url_painel || "";
     $("aviso-host").value = c.smtp_host || "";
@@ -1476,6 +1575,7 @@ async function loadDrive(forcar) {
   driveVistoEm = Date.now();
   try {
     const d = await api("/drive");
+    avisa("drive", d);
     const ult = d.ultimo;
     let estado = d.conectado ? "Conta Google conectada." : "Conta Google ainda não conectada — abra “Conectar conta Google” abaixo.";
     if (ult) estado += ` Último envio: ${ult.situacao === "RUNNING" ? "em andamento" : ROTULOS[ult.situacao] || ult.situacao} — ${ult.texto}`;
@@ -1566,6 +1666,7 @@ async function loadRelatorio() {
       relPrimeira = false;
     }
     const x = r.resumo;
+    if (!relQuery()) avisa("cobertura", x); // so o relatorio inteiro, sem filtro
     // um numero por ficha; "falharam" e "meses faltando" mudam de tom quando nao sao zero
     $("rel-resumo").innerHTML =
       `<span><b>${x.linhas}</b> linha(s)</span><span><b>${x.com_dados}</b> com dados</span><span><b>${x.sem_dados}</b> sem dados na fonte</span>` +
@@ -1600,10 +1701,11 @@ $("rel-atualizar").addEventListener("click", loadRelatorio);
 loadRelatorio();
 
 // ---------- Menu lateral: uma seção por vez ----------
-const SECOES = { painel: "Painel", coletar: "Coletar", agenda: "Agendamentos", fontes: "Fontes",
+const SECOES = { inicio: "Início", painel: "Painel", coletar: "Coletar", agenda: "Agendamentos", fontes: "Fontes",
                  documentos: "Documentos", relatorios: "Relatórios", envios: "Envios e avisos" };
 // frase curta embaixo do titulo de cada secao
 const SECOES_SUB = {
+  inicio: "De onde os dados vêm, por onde passam e onde ficam.",
   painel: "O que está rodando, o que já foi guardado e o que falhou.",
   coletar: "Dispare uma coleta agora, ponha na fila ou cadastre uma fonte nova.",
   agenda: "O que o sistema atualiza sozinho, e quando.",
@@ -1618,6 +1720,7 @@ function irPara(secao, atualizaHash = true) {
   if (!SECOES[secao]) secao = "painel";
   const mudou = secao !== secaoAtual;
   secaoAtual = secao;
+  document.body.dataset.secao = secao; // a abertura usa a tela inteira (inicio.css)
   document.querySelectorAll("[data-view]").forEach((el) => {
     const ativa = el.dataset.view === secao;
     el.classList.toggle("fora", !ativa);
@@ -1645,14 +1748,16 @@ function irPara(secao, atualizaHash = true) {
   try { localStorage.setItem("secao", secao); } catch (e) {}
   if (atualizaHash && location.hash !== "#" + secao) history.replaceState(null, "", "#" + secao);
   window.scrollTo(0, 0);
+  if (mudou) avisa("secao", secao);
 }
 // Foco pelo teclado numa faixa que rola para o lado (menu em tela estreita, tabela larga):
 // o navegador nao rola quando o elemento ja aparece em parte, e ele ficava cortado.
 // So com Tab (um clique nao pode mexer no que esta debaixo do ponteiro) e so na rolagem
 // da propria faixa, nunca na da pagina.
 let focoPorTeclado = false;
-document.addEventListener("keydown", (e) => { if (e.key === "Tab") focoPorTeclado = true; }, true);
-document.addEventListener("pointerdown", () => { focoPorTeclado = false; }, true);
+let peloTeclado = false; // a ultima acao foi uma tecla (o e.detail do clique nao serve: no Firefox, Enter num link manda 1)
+document.addEventListener("keydown", (e) => { peloTeclado = true; if (e.key === "Tab") focoPorTeclado = true; }, true);
+document.addEventListener("pointerdown", () => { focoPorTeclado = peloTeclado = false; }, true);
 document.addEventListener("focusin", (e) => {
   if (!focoPorTeclado || !e.target.closest) return;
   const faixa = e.target.closest("#menu, .tabela-rolavel");
@@ -1667,11 +1772,27 @@ document.addEventListener("focusin", (e) => {
 });
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-ir]");
-  if (b) irPara(b.dataset.ir);
+  // com Ctrl, Shift ou Cmd o link abre em outra aba, como qualquer link
+  if (!b || e.ctrlKey || e.metaKey || e.shiftKey) return;
+  e.preventDefault();
+  const secao = b.dataset.ir;
+  // o que estava sob o foco some com a secao antiga: o foco vai para o conteudo da nova
+  const vai = () => { irPara(secao); if (!b.getClientRects().length) $("conteudo").focus({ preventScroll: true }); };
+  // pelo teclado a troca e imediata; com o ponteiro, o bloco clicado se abre na secao
+  if (secao === secaoAtual || peloTeclado) return vai();
+  const bloco = b.closest(".bloco");
+  transforma(vai, {
+    de: bloco, tipo: bloco ? "bloco" : "secao",
+    para: () => document.querySelector(`[data-view="${secao}"] :is(.panel, .cards):not([hidden])`),
+  });
 });
 window.addEventListener("hashchange", () => irPara(location.hash.slice(1), false));
 (function () {
   let inicial = location.hash.slice(1);
-  if (!SECOES[inicial]) { try { inicial = localStorage.getItem("secao"); } catch (e) {} }
+  if (!SECOES[inicial]) {
+    // a primeira visita comeca pela abertura; as seguintes, pela ultima secao usada
+    try { inicial = localStorage.getItem("viuInicio") ? localStorage.getItem("secao") : "inicio"; } catch (e) {}
+  }
   irPara(inicial, false);
+  try { localStorage.setItem("viuInicio", "1"); } catch (e) {}
 })();

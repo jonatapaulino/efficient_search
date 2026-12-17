@@ -17,12 +17,16 @@
   var _tema = "auto";
   try { _tema = localStorage.getItem("tema") || "auto"; } catch (e) {}
   aplicarTema(_tema);
+  // computador que nao acompanhou os efeitos nesta aba (efeitos.js): ja abre sem os pesados
+  try { if (sessionStorage.getItem("leve")) document.documentElement.classList.add("leve"); } catch (e) {}
 </script>
-<link rel="stylesheet" href="style.css?v=16">
+<link rel="stylesheet" href="style.css?v=18">
+<link rel="stylesheet" href="inicio.css?v=1">
 </head>
 <body>
 <!-- icones do painel: um desenho por <symbol>; use com <svg class="i"><use href="#i-nome"/></svg> -->
 <svg class="sprite" aria-hidden="true" focusable="false">
+  <symbol id="i-inicio" viewBox="0 0 24 24"><path d="M4 10.2 12 3.5l8 6.7V19a1.5 1.5 0 01-1.5 1.5h-3.8v-6H9.3v6H5.5A1.5 1.5 0 014 19z"/></symbol>
   <symbol id="i-painel" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
   <symbol id="i-coletar" viewBox="0 0 24 24"><path d="M12 3v12m0 0l-4.5-4.5M12 15l4.5-4.5M4 21h16"/></symbol>
   <symbol id="i-relogio" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></symbol>
@@ -62,7 +66,7 @@
 </svg>
 
 <a class="pular" href="#conteudo">Pular para o conteúdo</a>
-<div class="fundo" aria-hidden="true"><i></i><i></i></div>
+<div class="fundo" aria-hidden="true"><i></i><i></i><i></i></div>
 
 <div class="app">
 <aside class="lateral">
@@ -74,6 +78,7 @@
     </div>
   </div>
   <nav class="menu" id="menu" aria-label="Seções do painel">
+    <button type="button" data-ir="inicio"><svg class="i" aria-hidden="true"><use href="#i-inicio"/></svg><span>Início</span></button>
     <button type="button" data-ir="painel"><svg class="i" aria-hidden="true"><use href="#i-painel"/></svg><span>Painel</span></button>
     <button type="button" data-ir="coletar"><svg class="i" aria-hidden="true"><use href="#i-coletar"/></svg><span>Coletar</span></button>
     <button type="button" data-ir="agenda"><svg class="i" aria-hidden="true"><use href="#i-relogio"/></svg><span>Agendamentos</span></button>
@@ -84,7 +89,7 @@
   </nav>
   <div class="lateral-rodape">
     <span id="versao" class="pill" title="Versão do sistema que está rodando (veja as novidades em Releases no GitHub)">–</span>
-    <span id="api-status" class="pill off">API offline</span>
+    <span id="api-status" class="pill">conectando…</span>
   </div>
 </aside>
 
@@ -95,7 +100,7 @@
     <p class="topo-sub" id="sub-view"></p>
   </div>
   <div class="header-right">
-    <label class="autorefresh" title="Recarrega os números e as tabelas a cada 5 segundos"><input type="checkbox" id="autorefresh" class="switch" role="switch" checked><span>atualizar sozinho <small>(5s)</small></span></label>
+    <label class="autorefresh" title="Recarrega os números e as tabelas a cada 5 segundos. Desligado, a tela fica parada."><input type="checkbox" id="autorefresh" class="switch" role="switch" checked><span>atualizar sozinho <small>(5s)</small></span></label>
     <div class="seg" id="tema" role="radiogroup" aria-label="Aparência do painel">
       <label title="Automático: segue o sistema"><input type="radio" name="tema" value="auto" checked><span class="seg-b"><svg class="i" aria-hidden="true"><use href="#i-monitor"/></svg></span><span class="so-leitor">Tema automático</span></label>
       <label title="Tema claro"><input type="radio" name="tema" value="claro"><span class="seg-b"><svg class="i" aria-hidden="true"><use href="#i-sol"/></svg></span><span class="so-leitor">Tema claro</span></label>
@@ -106,13 +111,135 @@
 
 <main id="conteudo" tabindex="-1">
 
+  <!-- ===================== INICIO ===================== -->
+  <!-- .cena: um desenho so (cena.js), preso na tela enquanto os textos passam por cima.
+       Os blocos de baixo (bento) mostram o estado de cada secao; inicio.js preenche tudo com dados da API. -->
+  <section class="vista inicio" data-view="inicio">
+    <div class="cena" id="cena">
+      <div class="cena-fixa" aria-hidden="true">
+        <div class="cena-palco">
+          <canvas id="cena-mapa" data-mapa="mapa-para.json?v=1"></canvas>
+          <div class="cena-fontes" id="cena-fontes"></div>
+          <div class="vidro cena-dica" id="cena-dica"><b></b><span></span></div>
+        </div>
+      </div>
+
+      <div class="abertura">
+        <div class="abertura-texto" data-prof="-0.14">
+          <h3 class="abertura-titulo" data-palavras>Dados públicos do Pará, prontos para usar.</h3>
+          <p class="abertura-sub">O coletor visita portais, APIs e planilhas dos órgãos, confere cada arquivo e guarda tudo em pastas por fonte e ano.</p>
+          <div class="abertura-acoes">
+            <button type="button" class="cta" data-ir="coletar">Nova coleta<span class="cta-seta" aria-hidden="true"><svg class="i"><use href="#i-avancar"/></svg></span></button>
+            <button type="button" class="botao-vidro" data-ir="painel">Ver o painel</button>
+          </div>
+        </div>
+        <div class="vidro cartao-solto solto-agora" data-prof="0.1">
+          <span class="sinal" id="ini-sinal" aria-hidden="true"></span>
+          <div>
+            <b id="ini-agora"><span class="osso" style="--l:9em"></span></b>
+            <span class="solto-sub" id="ini-agora-det"><span class="osso" style="--l:12em"></span></span>
+            <div class="bar" id="ini-barra" hidden><div class="bar-fill andando" id="ini-barra-fill"></div></div>
+          </div>
+        </div>
+        <div class="vidro cartao-solto solto-arquivos" data-prof="0.26">
+          <div class="solto-cab"><b>Últimos arquivos</b><button type="button" class="link" data-ir="documentos">ver todos</button></div>
+          <ul class="solto-lista" id="ini-arquivos" aria-busy="true">
+            <li><span class="osso" style="--l:86%"></span></li><li><span class="osso" style="--l:72%"></span></li><li><span class="osso" style="--l:80%"></span></li>
+          </ul>
+        </div>
+      </div>
+
+      <div class="frase"><p data-palavras>Cada órgão publica do seu jeito: um PDF no portal, uma planilha dentro de um zip, uma tabela na página, uma API. O coletor guarda o caminho de cada um e volta lá sozinho.</p></div>
+
+      <div class="caminho">
+        <h3 class="so-leitor">O caminho de um dado</h3>
+        <span class="trilho" aria-hidden="true"><i class="trilho-feito"></i></span>
+        <ol>
+          <li class="passo-cena"><div class="vidro passo-texto">
+            <h4>Encontrar</h4>
+            <p>Você cadastra o endereço uma vez. Nos portais, o robô segue os links até achar os PDFs. Nas APIs e nas tabelas, ele lê página por página.</p>
+            <p class="passo-vivo" id="ini-vivo-fontes"><span class="osso" style="--l:10em"></span></p>
+          </div></li>
+          <li class="passo-cena"><div class="vidro passo-texto">
+            <h4>Baixar</h4>
+            <p>Cada arquivo é conferido quando chega. Se o site cair, o sistema espera e tenta de novo, até cinco vezes. O que já veio não é baixado outra vez.</p>
+            <p class="passo-vivo" id="ini-vivo-arquivos"><span class="osso" style="--l:13em"></span></p>
+          </div></li>
+          <li class="passo-cena"><div class="vidro passo-texto">
+            <h4>Organizar</h4>
+            <p>Tabela de página, JSON e planilha viram CSV, uma linha por registro. Dá para filtrar na origem e ficar só com os municípios do Pará.</p>
+            <p class="passo-vivo">144 municípios, pelo código do IBGE</p>
+          </div></li>
+          <li class="passo-cena"><div class="vidro passo-texto">
+            <h4>Entregar</h4>
+            <p>Os arquivos ficam em pastas, prontos para abrir. Um clique envia ao Google Drive só o que ainda não está lá. O relatório do que entrou e do que falta sai em CSV, Excel ou PDF.</p>
+            <p class="passo-vivo"><button type="button" class="link" data-ir="relatorios">Abrir os relatórios</button></p>
+          </div></li>
+        </ol>
+      </div>
+    </div>
+
+    <div class="inicio-bloco">
+      <h3 class="inicio-titulo">Por onde começar</h3>
+      <div class="bento" data-luz>
+        <div class="bloco b-coletar">
+          <span class="favo" aria-hidden="true"></span>
+          <h4><a href="#coletar" data-ir="coletar">Coletar</a></h4>
+          <p>Escolha uma base já conferida ou cadastre um site novo. Dá para testar e ver as colunas antes de salvar.</p>
+          <ul class="leque" id="ini-bases" aria-busy="true"><li><span class="osso" style="--l:70%"></span></li><li><span class="osso" style="--l:60%"></span></li><li><span class="osso" style="--l:75%"></span></li></ul>
+        </div>
+        <div class="bloco b-fontes">
+          <h4><a href="#fontes" data-ir="fontes">Fontes</a></h4>
+          <p id="ini-fontes-n"><span class="osso" style="--l:9em"></span></p>
+          <div class="siglas" id="ini-siglas" aria-busy="true"><span class="osso ficha" style="--l:5em"></span><span class="osso ficha" style="--l:7em"></span><span class="osso ficha" style="--l:4em"></span><span class="osso ficha" style="--l:6em"></span><span class="osso ficha" style="--l:5em"></span></div>
+        </div>
+        <div class="bloco b-painel">
+          <h4><a href="#painel" data-ir="painel">Painel</a></h4>
+          <p id="ini-painel"><span class="osso" style="--l:8em"></span></p>
+          <p class="bloco-numero" id="ini-falhas"><span class="osso" style="--l:2.4em"></span></p>
+        </div>
+        <div class="bloco b-agenda">
+          <h4><a href="#agenda" data-ir="agenda">Agendamentos</a></h4>
+          <p id="ini-agenda"><span class="osso" style="--l:16em"></span></p>
+          <div class="regua" id="ini-regua" aria-hidden="true"></div>
+        </div>
+        <div class="bloco b-documentos">
+          <h4><a href="#documentos" data-ir="documentos">Documentos</a></h4>
+          <p id="ini-docs-n"><span class="osso" style="--l:9em"></span></p>
+          <div class="mosaico" id="ini-mosaico" aria-hidden="true"></div>
+          <p class="legenda" id="ini-mosaico-leg"></p>
+        </div>
+        <div class="bloco b-relatorios">
+          <h4><a href="#relatorios" data-ir="relatorios">Relatórios</a></h4>
+          <p>O que veio e o que falta, por dado e por órgão.</p>
+          <div class="fatias" id="ini-fatias" aria-hidden="true"></div>
+          <p class="legenda" id="ini-cobertura"><span class="osso" style="--l:10em"></span></p>
+        </div>
+        <div class="bloco b-envios">
+          <h4><a href="#envios" data-ir="envios">Envios e avisos</a></h4>
+          <ul class="estados">
+            <li><svg class="i" aria-hidden="true"><use href="#i-carta"/></svg><span>E-mail</span><b id="ini-email"><span class="osso" style="--l:5em"></span></b></li>
+            <li><svg class="i" aria-hidden="true"><use href="#i-nuvem"/></svg><span>Google Drive</span><b id="ini-drive"><span class="osso" style="--l:6em"></span></b></li>
+          </ul>
+        </div>
+      </div>
+    </div>
+
+    <div class="assinatura">
+      <p class="assinatura-nome" id="assinatura" role="img" aria-label="Dados Públicos"><span aria-hidden="true">Dados Públicos</span></p>
+      <p class="assinatura-nota">Projeto independente e não oficial, sem vínculo com o Governo do Pará. Mapa feito com a malha municipal do IBGE.</p>
+    </div>
+  </section>
+
   <!-- ===================== PAINEL ===================== -->
   <section class="vista" data-view="painel">
-    <div class="cards" id="overview-cards">
+    <!-- blocos do painel: "Coleta agora" ocupa duas linhas; "Ultimas tarefas" fecha a grade de ponta a ponta.
+         data-luz: a borda acende perto do ponteiro e o bloco se inclina (efeitos.js) -->
+    <div class="cards" id="overview-cards" data-luz>
       <div class="card card-agora" id="card-agora" title="O que o sistema está baixando neste momento">
-        <span class="card-ico"><svg class="i" aria-hidden="true"><use href="#i-coletar"/></svg></span>
+        <span class="favo" aria-hidden="true"></span>
+        <div class="card-topo"><span class="card-ico"><svg class="i" aria-hidden="true"><use href="#i-coletar"/></svg></span><span class="card-label">Coleta agora</span></div>
         <div class="card-txt">
-          <span class="card-label">Coleta agora</span>
           <span class="card-value small" id="agora-titulo">–</span>
           <span class="card-sub" id="agora-detalhe"></span>
           <div class="bar" id="agora-barra" hidden><div class="bar-fill andando" id="agora-barra-fill"></div></div>
@@ -121,43 +248,38 @@
           <button type="button" class="cta" data-ir="coletar">Nova coleta<span class="cta-seta" aria-hidden="true"><svg class="i"><use href="#i-avancar"/></svg></span></button>
         </div>
       </div>
-      <div class="card" title="Coletas que você pôs na fila automática (Dados abertos → Pôr na fila). Rodam uma por vez, sozinhas.">
-        <span class="card-ico t-agua"><svg class="i" aria-hidden="true"><use href="#i-camadas"/></svg></span>
-        <div class="card-txt">
-          <span class="card-label">Fila de coletas</span>
-          <span class="card-value small" id="fila-resumo">–</span>
-          <span class="card-sub" id="fila-detalhe"></span>
-        </div>
+      <div class="card" title="Arquivos (PDF e CSV) guardados no servidor">
+        <div class="card-topo"><span class="card-ico t-verde"><svg class="i" aria-hidden="true"><use href="#i-caixa"/></svg></span><span class="card-label">Arquivos guardados</span></div>
+        <span class="card-value" id="guardado-n">–</span>
+        <span class="card-sub"><span id="guardado-tam"></span><a id="link-arquivos" href="http://localhost:8001" target="_blank" rel="noopener" title="Abre a página com as pastas e arquivos (precisa do atalho abrir-painel-servidor aberto)">ver arquivos<svg class="i" aria-hidden="true"><use href="#i-externo"/></svg></a></span>
       </div>
       <div class="card warn" id="card-falhas" title="Partes que não deram certo (link quebrado, arquivo que não é PDF, erro da API). Órgão sem dados no período NÃO conta como falha.">
-        <span class="card-ico t-laranja"><svg class="i" aria-hidden="true"><use href="#i-alerta"/></svg></span>
-        <div class="card-txt">
-          <span class="card-label">Falhas</span>
-          <span class="card-value" id="docs-fail">–</span>
-          <span class="card-sub" id="falhas-detalhe"></span>
-          <button type="button" id="btn-falhas" class="mini" hidden title="Mostra o motivo de cada falha e permite tentar de novo ou descartar">ver e resolver</button>
-        </div>
+        <div class="card-topo"><span class="card-ico t-laranja"><svg class="i" aria-hidden="true"><use href="#i-alerta"/></svg></span><span class="card-label">Falhas</span></div>
+        <span class="card-value" id="docs-fail">–</span>
+        <span class="card-sub" id="falhas-detalhe"></span>
+        <button type="button" id="btn-falhas" class="mini" hidden title="Mostra o motivo de cada falha e permite tentar de novo ou descartar">ver e resolver</button>
       </div>
-      <div class="card" title="Arquivos (PDF e CSV) guardados no servidor">
-        <span class="card-ico t-verde"><svg class="i" aria-hidden="true"><use href="#i-caixa"/></svg></span>
-        <div class="card-txt">
-          <span class="card-label">Arquivos guardados</span>
-          <span class="card-value" id="guardado-n">–</span>
-          <span class="card-sub"><span id="guardado-tam"></span><a id="link-arquivos" href="http://localhost:8001" target="_blank" rel="noopener" title="Abre a página com as pastas e arquivos (precisa do atalho abrir-painel-servidor aberto)">ver arquivos<svg class="i" aria-hidden="true"><use href="#i-externo"/></svg></a></span>
-        </div>
+      <div class="card" title="Coletas que você pôs na fila automática (Dados abertos → Pôr na fila). Rodam uma por vez, sozinhas.">
+        <div class="card-topo"><span class="card-ico t-agua"><svg class="i" aria-hidden="true"><use href="#i-camadas"/></svg></span><span class="card-label">Fila de coletas</span></div>
+        <span class="card-value small" id="fila-resumo">–</span>
+        <span class="card-sub" id="fila-detalhe"></span>
       </div>
       <div class="card" title="Espaço que ainda sobra no disco onde os arquivos ficam">
-        <span class="card-ico t-azul"><svg class="i" aria-hidden="true"><use href="#i-disco"/></svg></span>
-        <div class="card-txt">
-          <span class="card-label">Espaço livre</span>
-          <span class="card-value" id="espaco-livre">–</span>
-        </div>
+        <div class="card-topo"><span class="card-ico t-azul"><svg class="i" aria-hidden="true"><use href="#i-disco"/></svg></span><span class="card-label">Espaço livre</span></div>
+        <span class="card-value" id="espaco-livre">–</span>
       </div>
-      <div class="card" title="Arquivos baixados e falhas nas últimas 24 horas — mostra se o sistema está trabalhando">
-        <span class="card-ico t-agua"><svg class="i" aria-hidden="true"><use href="#i-relogio"/></svg></span>
-        <div class="card-txt">
-          <span class="card-label">Últimas 24h</span>
+      <div class="card card-ritmo">
+        <div class="ritmo-txt" title="Arquivos baixados e falhas nas últimas 24 horas — mostra se o sistema está trabalhando">
+          <div class="card-topo"><span class="card-ico t-verde"><svg class="i" aria-hidden="true"><use href="#i-pulso"/></svg></span><span class="card-label">Últimas 24 horas</span></div>
           <span class="card-value small" id="docs-24h">–</span>
+        </div>
+        <div class="ritmo-grafico">
+          <div class="ritmo-cab">
+            <span class="ritmo-legenda" id="ritmo-legenda">Arquivos baixados em cada uma das últimas tarefas</span>
+            <span class="legenda" id="ritmo-cores"></span>
+          </div>
+          <div class="ritmo" id="ritmo" role="img" aria-labelledby="ritmo-legenda" aria-describedby="ritmo-resumo"></div>
+          <span class="so-leitor" id="ritmo-resumo"></span>
         </div>
       </div>
     </div>
@@ -227,7 +349,7 @@
       </header>
       <div class="tabela-rolavel"><table class="t-tarefas">
         <thead><tr><th>Tarefa</th><th>Fonte</th><th>Situação</th><th>Progresso</th><th>Itens</th><th>OK</th><th>Falhas</th><th>Início</th><th>Ações</th></tr></thead>
-        <tbody id="jobs-tbody"><tr><td colspan="9" class="empty carregando">carregando…</td></tr></tbody>
+        <tbody id="jobs-tbody"><tr><td colspan="9" class="esq"><span class="so-leitor">carregando…</span><i class="ossos ossos-tarefas"></i></td></tr></tbody>
       </table></div>
     </section>
   </section>
@@ -245,7 +367,7 @@
         </div>
       </header>
       <div class="panel-corpo start-form">
-        <div id="secretaria-checks" class="checks"><span class="carregando">carregando…</span></div>
+        <div id="secretaria-checks" class="checks"><span class="so-leitor">carregando…</span><span class="osso ficha" style="--l:6em"></span><span class="osso ficha" style="--l:8em"></span><span class="osso ficha" style="--l:5em"></span><span class="osso ficha" style="--l:7em"></span><span class="osso ficha" style="--l:9em"></span><span class="osso ficha" style="--l:6em"></span><span class="osso ficha" style="--l:5em"></span><span class="osso ficha" style="--l:8em"></span><span class="osso ficha" style="--l:6em"></span></div>
         <div class="linha">
           <label class="campo estreito" title="Vazio = usa a profundidade cadastrada na secretaria (ou o padrão do sistema)"><span class="rotulo">Profundidade</span><input type="number" id="max-depth" placeholder="padrão" min="0" max="10"></label>
           <div class="campo" id="anos-diario" hidden title="Anos do Diário Oficial a baixar">
@@ -346,7 +468,7 @@
           <details id="folha-orgaos-box" class="dobra">
             <summary>ou selecione órgãos específicos</summary>
             <div class="dobra-corpo">
-              <div id="folha-orgaos-checks" class="checks"><span class="carregando">carregando…</span></div>
+              <div id="folha-orgaos-checks" class="checks" role="group" aria-label="Órgãos" tabindex="0"><span class="so-leitor">carregando…</span><span class="osso ficha" style="--l:6em"></span><span class="osso ficha" style="--l:8em"></span><span class="osso ficha" style="--l:5em"></span><span class="osso ficha" style="--l:7em"></span><span class="osso ficha" style="--l:9em"></span><span class="osso ficha" style="--l:6em"></span><span class="osso ficha" style="--l:5em"></span><span class="osso ficha" style="--l:8em"></span><span class="osso ficha" style="--l:6em"></span></div>
             </div>
           </details>
         </div>
@@ -484,7 +606,7 @@
           <button type="button" id="auto-nenhum" class="mini">desmarcar todos</button>
           <button type="button" id="auto-sugestao" class="mini">aplicar sugestão (dados do dia a dia = todo dia)</button>
         </div>
-        <div id="auto-lista"></div>
+        <div id="auto-lista"><div class="auto-itens" aria-hidden="true"><i class="osso osso-item"></i><i class="osso osso-item"></i><i class="osso osso-item"></i><i class="osso osso-item"></i><i class="osso osso-item"></i><i class="osso osso-item"></i><i class="osso osso-item"></i><i class="osso osso-item"></i><i class="osso osso-item"></i></div></div>
         <p class="hint">A agenda diária de cada fonte (secretarias e Diário Oficial) fica em <button type="button" class="link" data-ir="fontes">Fontes</button>.</p>
       </div>
       <!-- rodape preso na base da tela enquanto a lista rola: ligar e salvar sempre a mao -->
@@ -512,7 +634,7 @@
       </header>
       <div class="tabela-rolavel"><table class="t-fontes">
         <thead><tr><th>Sigla</th><th class="c">Tipo</th><th>URL base</th><th class="c" title="Quantos cliques o robô anda a partir da URL cadastrada até achar os PDFs. 0 = só a própria página; 1 = ela e as páginas que ela linka; 2 = mais um nível…">Profundidade</th><th class="c" title="Quais PDFs baixar nesta fonte (só portais)">PDFs</th><th title="Raspar esta fonte todo dia, no horário escolhido">Agenda diária</th><th class="c">Situação</th><th>Ações</th></tr></thead>
-        <tbody id="secs-tbody"><tr><td colspan="8" class="empty carregando">carregando…</td></tr></tbody>
+        <tbody id="secs-tbody"><tr><td colspan="8" class="esq"><span class="so-leitor">carregando…</span><i class="ossos ossos-fontes"></i></td></tr></tbody>
       </table></div>
       <p class="panel-rodape"><b>Agenda diária</b>: marque a caixa da fonte que deve ser raspada todo dia e escolha o horário (horário de Brasília). Se o computador/Docker estiver desligado na hora, ela roda assim que voltar. Fonte desativada não roda.</p>
     </section>
@@ -562,7 +684,7 @@
       </header>
       <div class="tabela-rolavel"><table class="t-docs">
         <thead><tr><th>URL</th><th>Situação</th><th class="c">PDF válido</th><th>Tamanho</th><th>SHA-256</th><th>Arquivo</th><th title="Quando o arquivo chegou (passe o mouse para ver quando foi encontrado)">Chegou em</th></tr></thead>
-        <tbody id="docs-tbody"><tr><td colspan="7" class="empty carregando">carregando…</td></tr></tbody>
+        <tbody id="docs-tbody"><tr><td colspan="7" class="esq"><span class="so-leitor">carregando…</span><i class="ossos ossos-docs"></i></td></tr></tbody>
       </table></div>
       <div class="pagination">
         <button type="button" id="pg-prev" class="mini"><svg class="i" aria-hidden="true"><use href="#i-seta-esq"/></svg>anterior</button>
@@ -608,10 +730,10 @@
         </div>
         <button type="button" id="rel-atualizar" class="mini"><svg class="i" aria-hidden="true"><use href="#i-atualiza"/></svg>atualizar</button>
       </div>
-      <div id="rel-resumo" class="resumo"><span class="carregando">carregando…</span></div>
+      <div id="rel-resumo" class="resumo"><i class="so-leitor">carregando…</i><i class="osso ficha" style="--l:6em"></i><i class="osso ficha" style="--l:7em"></i><i class="osso ficha" style="--l:10em"></i><i class="osso ficha" style="--l:6em"></i><i class="osso ficha" style="--l:7em"></i><i class="osso ficha" style="--l:11em"></i><i class="osso ficha" style="--l:8em"></i></div>
       <div class="tabela-rolavel"><table class="t-rel">
         <thead><tr><th>Dado</th><th>Órgão</th><th>Período</th><th>Com dados</th><th title="O portal não publica esse mês/ano para o órgão (não é erro)">Sem dados</th><th title="Tentou e não conseguiu: dá para refazer">Falharam</th><th>Pendentes</th><th title="Meses/anos entre o primeiro e o último coletados que nunca foram tentados">Faltando</th><th>Tamanho</th><th>Atualizado</th></tr></thead>
-        <tbody id="rel-tbody"><tr><td colspan="10" class="empty carregando">carregando…</td></tr></tbody>
+        <tbody id="rel-tbody"><tr><td colspan="10" class="esq"><span class="so-leitor">carregando…</span><i class="ossos ossos-rel"></i></td></tr></tbody>
       </table></div>
       <p class="panel-rodape">"Sem dados na fonte" = o portal não publica aquele mês/ano para o órgão (não é erro). "Falharam" = tentou e não conseguiu: dá para refazer. "Meses faltando" = períodos entre o primeiro e o último coletados que nunca foram tentados.</p>
     </section>
@@ -709,7 +831,7 @@
     <div class="dlg-cab">
       <span class="dlg-ico" aria-hidden="true"><svg class="i"><use id="dlg-ico" href="#i-info"/></svg></span>
       <div class="dlg-txt">
-        <h3 id="dlg-titulo"></h3>
+        <h3 id="dlg-titulo">Confirmação</h3>
         <p class="dlg-texto" id="dlg-texto"></p>
       </div>
     </div>
@@ -720,6 +842,9 @@
     </div>
   </form>
 </dialog>
-<script src="app.js?v=31"></script>
+<script src="app.js?v=32"></script>
+<script src="efeitos.js?v=1"></script>
+<script src="inicio.js?v=1"></script>
+<script src="cena.js?v=1"></script>
 </body>
 </html>
