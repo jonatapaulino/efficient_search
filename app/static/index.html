@@ -520,7 +520,7 @@
           <div id="col-catalogo-info" class="callout catalogo-info" hidden></div>
           <!-- linha 1: identificacao e tipo de leitura -->
           <div class="col-linha">
-            <label class="campo medio"><span class="rotulo">Sigla</span><input id="col-sigla" placeholder="SIGLA" maxlength="20" required></label>
+            <label class="campo medio"><span class="rotulo">Sigla</span><input id="col-sigla" spellcheck="false" autocapitalize="characters" placeholder="SIGLA" maxlength="20" required></label>
             <label class="campo cresce"><span class="rotulo">Tipo de leitura</span><select id="col-modo" title="Como ler a resposta do site">
               <option value="json">API / JSON</option>
               <option value="tabela_html">Página com tabela (HTML)</option>
@@ -531,11 +531,11 @@
           </div>
           <!-- linha 2: endereco -->
           <div class="col-linha">
-            <label class="campo grow"><span class="rotulo">Endereço (URL)</span><input id="col-url" placeholder="https://site.pa.gov.br/api/dados?pagina={page}" maxlength="4000" required title="Marcadores: {page} = número da página (1, 2, 3…) · {offset} = deslocamento (0, tamanho, 2×tamanho…) · {nome} = uma variável do grupo “avançado”"></label>
+            <label class="campo grow"><span class="rotulo">Endereço (URL)</span><input id="col-url" spellcheck="false" inputmode="url" autocapitalize="none" placeholder="https://site.pa.gov.br/api/dados?pagina={page}" maxlength="4000" required title="Marcadores: {page} = número da página (1, 2, 3…) · {offset} = deslocamento (0, tamanho, 2×tamanho…) · {nome} = uma variável do grupo “avançado”"></label>
           </div>
           <!-- linha 3: onde estao os dados e paginacao -->
           <div class="col-linha">
-            <label class="campo grow"><span class="rotulo">Onde estão os dados <i>(opcional)</i></span><input id="col-caminho" placeholder="onde estão os dados (opcional) — JSON: dados.itens · tabela: table.lista" maxlength="255" title="JSON: caminho até a lista (vazio = acha sozinho; features.*.properties = o campo properties de cada item). Tabela: seletor CSS (vazio = a maior tabela da página). Arquivo de dados: aba da planilha ou arquivo dentro do .zip."></label>
+            <label class="campo grow"><span class="rotulo">Onde estão os dados <i>(opcional)</i></span><input id="col-caminho" spellcheck="false" autocapitalize="none" placeholder="onde estão os dados (opcional) — JSON: dados.itens · tabela: table.lista" maxlength="255" title="JSON: caminho até a lista (vazio = acha sozinho; features.*.properties = o campo properties de cada item). Tabela: seletor CSS (vazio = a maior tabela da página). Arquivo de dados: aba da planilha ou arquivo dentro do .zip."></label>
             <label class="campo estreito" title="Quantas páginas buscar no máximo (só vale se o endereço tem {page} ou {offset})"><span class="rotulo">Páginas</span><input id="col-max" type="number" min="1" max="5000" value="1"></label>
             <label class="campo estreito" title="Primeiro número que entra no {page}"><span class="rotulo">Começa em</span><input id="col-ini" type="number" min="0" value="1"></label>
             <label class="campo estreito" title="Quantas linhas o site devolve por pedido — só para endereços com {offset} (0 = não usa)"><span class="rotulo">Por página</span><input id="col-passo" type="number" min="0" max="1000000" value="0"></label>
@@ -548,16 +548,16 @@
             <div class="dobra-corpo">
               <div class="grade avancado">
                 <label class="campo"><span class="rotulo">Variáveis <i>— um pedido por valor; o valor vira coluna</i></span>
-                  <textarea id="col-variaveis" rows="3" placeholder="ano = 2020..2025&#10;mun = municipios-pa-6" maxlength="4000"></textarea>
+                  <textarea id="col-variaveis" spellcheck="false" autocapitalize="none" rows="3" placeholder="ano = 2020..2025&#10;mun = municipios-pa-6" maxlength="4000"></textarea>
                   <span class="hint">Use <code>{nome}</code> no endereço. Valores: <code>a, b, c</code> · <code>2018..2025</code> · <code>municipios-pa</code> (144 códigos do IBGE, 7 dígitos) · <code>municipios-pa-6</code> (6 dígitos). Todos num pedido só: <code>{todos-municipios-pa}</code>.</span></label>
                 <label class="campo"><span class="rotulo">Filtro <i>— só as linhas que passam são guardadas</i></span>
-                  <textarea id="col-filtro" rows="3" placeholder="SG_UF = PA" maxlength="2000"></textarea>
+                  <textarea id="col-filtro" spellcheck="false" rows="3" placeholder="SG_UF = PA" maxlength="2000"></textarea>
                   <span class="hint"><code>coluna = valor</code> · <code>!=</code> diferente · <code>~</code> contém · <code>!~</code> não contém · <code>^=</code> começa com · <code>a|b</code> um ou outro. Sem diferença de maiúsculas nem acentos.</span></label>
                 <label class="campo"><span class="rotulo">Corpo do pedido <i>— preenchido, vai por POST</i></span>
-                  <textarea id="col-corpo" rows="3" placeholder='{"filtro": {"uf": 15}, "ano": {ano}}' maxlength="20000"></textarea>
+                  <textarea id="col-corpo" spellcheck="false" autocapitalize="none" rows="3" placeholder='{"filtro": {"uf": 15}, "ano": {ano}}' maxlength="20000"></textarea>
                   <span class="hint">JSON ou formulário; aceita os mesmos marcadores do endereço.</span></label>
                 <label class="campo"><span class="rotulo">Cabeçalhos <i>— ex.: token de acesso</i></span>
-                  <textarea id="col-cab" rows="3" placeholder="Authorization: Bearer xxxxx" maxlength="2000"></textarea>
+                  <textarea id="col-cab" spellcheck="false" autocapitalize="none" rows="3" placeholder="Authorization: Bearer xxxxx" maxlength="2000"></textarea>
                   <span class="hint">Valores já guardados aparecem como ******** — deixe assim para manter.</span></label>
               </div>
             </div>
@@ -651,10 +651,10 @@
       </header>
       <div class="panel-corpo">
         <form id="sec-form" class="inline-form">
-          <label class="campo medio"><span class="rotulo">Sigla</span><input id="sec-sigla" placeholder="SIGLA" maxlength="20" required></label>
-          <label class="campo grow"><span class="rotulo">URL do portal</span><input id="sec-url" placeholder="https://portal.pa.gov.br/..." maxlength="255" required></label>
+          <label class="campo medio"><span class="rotulo">Sigla</span><input id="sec-sigla" spellcheck="false" autocapitalize="characters" placeholder="SIGLA" maxlength="20" required></label>
+          <label class="campo grow"><span class="rotulo">URL do portal</span><input id="sec-url" spellcheck="false" inputmode="url" autocapitalize="none" placeholder="https://portal.pa.gov.br/..." maxlength="255" required></label>
           <label class="campo estreito" title="Quantos cliques o robô anda a partir da URL cadastrada até achar os PDFs. 0 = só a própria página; 1 = ela e as páginas que ela linka; 2 = mais um nível… Vazio = padrão do sistema."><span class="rotulo">Profundidade</span><input id="sec-depth" type="number" min="0" max="10" placeholder="padrão"></label>
-          <label class="campo medio" title="Quais PDFs baixar. Vazio = padrão do sistema (editais, contratos, convênios…). * = todos os PDFs do site. Ou uma regex, ex.: remunera|inativ"><span class="rotulo">PDFs a baixar</span><input id="sec-filtro" placeholder="vazio = só financeiros" maxlength="255"></label>
+          <label class="campo medio" title="Quais PDFs baixar. Vazio = padrão do sistema (editais, contratos, convênios…). * = todos os PDFs do site. Ou uma regex, ex.: remunera|inativ"><span class="rotulo">PDFs a baixar</span><input id="sec-filtro" spellcheck="false" placeholder="vazio = só financeiros" maxlength="255"></label>
           <label class="check nowrap" title="Dispara a raspagem logo após cadastrar"><input id="sec-run" type="checkbox">raspar agora</label>
           <button class="primary"><svg class="i" aria-hidden="true"><use href="#i-mais"/></svg>Adicionar</button>
         </form>
@@ -716,7 +716,7 @@
       <div class="barra-filtros">
         <div class="filters">
           <select id="rel-dataset" title="Tipo de dado" aria-label="Tipo de dado"><option value="">Todos os dados</option></select>
-          <input id="rel-orgao" placeholder="órgão (parte do nome)" aria-label="Órgão (parte do nome)">
+          <input id="rel-orgao" spellcheck="false" placeholder="órgão (parte do nome)" aria-label="Órgão (parte do nome)">
           <select id="rel-ano" title="Ano" aria-label="Ano"><option value="">Todos os anos</option></select>
           <select id="rel-sit" title="Situação" aria-label="Situação">
             <option value="">Todas as situações</option>
@@ -735,7 +735,7 @@
         <thead><tr><th>Dado</th><th>Órgão</th><th>Período</th><th>Com dados</th><th title="O portal não publica esse mês/ano para o órgão (não é erro)">Sem dados</th><th title="Tentou e não conseguiu: dá para refazer">Falharam</th><th>Pendentes</th><th title="Meses/anos entre o primeiro e o último coletados que nunca foram tentados">Faltando</th><th>Tamanho</th><th>Atualizado</th></tr></thead>
         <tbody id="rel-tbody"><tr><td colspan="10" class="esq"><span class="so-leitor">carregando…</span><i class="ossos ossos-rel"></i></td></tr></tbody>
       </table></div>
-      <p class="panel-rodape">"Sem dados na fonte" = o portal não publica aquele mês/ano para o órgão (não é erro). "Falharam" = tentou e não conseguiu: dá para refazer. "Meses faltando" = períodos entre o primeiro e o último coletados que nunca foram tentados.</p>
+      <p class="panel-rodape">“Sem dados na fonte” = o portal não publica aquele mês/ano para o órgão (não é erro). “Falharam” = tentou e não conseguiu: dá para refazer. “Meses faltando” = períodos entre o primeiro e o último coletados que nunca foram tentados.</p>
     </section>
   </section>
 
@@ -754,17 +754,17 @@
         </header>
         <div class="panel-corpo">
           <p class="callout carregando" id="aviso-estado">verificando…</p>
-          <label class="campo"><span class="rotulo">E-mails que recebem o aviso <i>(separe por vírgula)</i></span><input id="aviso-dest" type="text" placeholder="um@exemplo.com, dois@exemplo.com, tres@exemplo.com"></label>
-          <label class="campo"><span class="rotulo">Endereço do painel <i>(para os links do e-mail)</i></span><input id="aviso-url" type="url" placeholder="http://servidor:8000"></label>
+          <label class="campo"><span class="rotulo">E-mails que recebem o aviso <i>(separe por vírgula)</i></span><input id="aviso-dest" spellcheck="false" inputmode="email" autocapitalize="none" type="text" placeholder="um@exemplo.com, dois@exemplo.com, tres@exemplo.com"></label>
+          <label class="campo"><span class="rotulo">Endereço do painel <i>(para os links do e-mail)</i></span><input id="aviso-url" spellcheck="false" type="url" placeholder="http://servidor:8000"></label>
           <details id="aviso-smtp" class="dobra">
             <summary>Conta que envia os e-mails (SMTP)</summary>
             <div class="dobra-corpo">
               <div class="grade">
-                <label class="campo"><span class="rotulo">Servidor</span><input id="aviso-host" type="text" placeholder="smtp.gmail.com"></label>
+                <label class="campo"><span class="rotulo">Servidor</span><input id="aviso-host" spellcheck="false" autocapitalize="none" type="text" placeholder="smtp.gmail.com"></label>
                 <label class="campo"><span class="rotulo">Porta</span><input id="aviso-porta" type="number" value="587"></label>
-                <label class="campo"><span class="rotulo">Usuário</span><input id="aviso-user" type="text" autocomplete="off"></label>
+                <label class="campo"><span class="rotulo">Usuário</span><input id="aviso-user" spellcheck="false" autocapitalize="none" type="text" autocomplete="off"></label>
                 <label class="campo"><span class="rotulo">Senha</span><input id="aviso-senha" type="password" autocomplete="new-password" placeholder="vazio = manter a atual"></label>
-                <label class="campo largo"><span class="rotulo">Remetente <i>(opcional)</i></span><input id="aviso-rem" type="text" placeholder="igual ao usuário"></label>
+                <label class="campo largo"><span class="rotulo">Remetente <i>(opcional)</i></span><input id="aviso-rem" spellcheck="false" autocapitalize="none" type="text" placeholder="igual ao usuário"></label>
               </div>
               <p class="hint">Senha vazia mantém a atual; ao trocar o servidor, digite de novo. Gmail: use uma <b>senha de app</b> (Conta Google → Segurança → Senhas de app), não a senha normal.</p>
             </div>
@@ -793,7 +793,7 @@
         <div class="panel-corpo">
           <p class="callout carregando" id="drive-estado">verificando…</p>
           <div class="start-form" id="drive-form">
-            <label class="campo"><span class="rotulo">Link da pasta do Drive</span><input id="drive-link" type="url" placeholder="https://drive.google.com/drive/folders/..."></label>
+            <label class="campo"><span class="rotulo">Link da pasta do Drive</span><input id="drive-link" spellcheck="false" type="url" placeholder="https://drive.google.com/drive/folders/..."></label>
             <label class="campo"><span class="rotulo">O que enviar</span><select id="drive-origem"><option value="">todos os arquivos</option></select></label>
             <div class="start-actions">
               <button type="button" id="drive-enviar" class="primary"><svg class="i" aria-hidden="true"><use href="#i-nuvem"/></svg>Enviar para o Drive</button>
@@ -808,7 +808,7 @@
                 <li>O navegador abre: entre com a conta Google onde os arquivos devem ficar e autorize.</li>
                 <li>Volte ao PowerShell, copie o código que apareceu (começa com <code>{"access_token"</code> e termina em <code>}</code>) e cole abaixo.</li>
               </ol>
-              <textarea id="drive-token" rows="3" placeholder='{"access_token":"...","refresh_token":"...",...}' aria-label="Código do rclone authorize"></textarea>
+              <textarea id="drive-token" spellcheck="false" autocapitalize="none" rows="3" placeholder='{"access_token":"...","refresh_token":"...",...}' aria-label="Código do rclone authorize"></textarea>
               <div class="start-actions">
                 <button type="button" id="drive-conectar">Conectar</button>
                 <button type="button" id="drive-desconectar" class="mini perigo" hidden>desconectar a conta</button>

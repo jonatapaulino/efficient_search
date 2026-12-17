@@ -173,17 +173,19 @@ body[data-secao="inicio"] .conteudo::before { display: none; }
 
 .mosaico { margin-top: auto; padding-top: 16px; }
 .mosaico svg { display: block; width: 100%; max-height: 96px; }
-.mosaico path { fill: var(--field-border); }
+.mosaico path { fill: var(--field-border); fill-rule: evenodd; } /* partido = falhou, vazado = sem dados: ver a legenda em style.css */
 .mosaico .ok { fill: var(--primary); }
 .mosaico .ruim { fill: var(--danger); }
 .mosaico .sem { fill: var(--warning); }
 .mosaico .nada { fill: var(--surface-3); }
-.fatias { display: flex; gap: 2px; height: 12px; margin-top: auto; border-radius: 999px; overflow: hidden; }
+.fatias { display: flex; gap: 2px; height: 12px; margin-top: auto; }
 .fatias i { flex: 1 1 0; min-width: 4px; background: var(--field-border); }
 .fatias .ok { background: var(--primary); }
-.fatias .ruim { background: var(--danger); }
-.fatias .sem { background: var(--warning); }
+.fatias .ruim { min-width: 10px; background: linear-gradient(110deg, var(--danger) calc(50% - 1.5px), transparent calc(50% - 1.25px) calc(50% + 1.25px), var(--danger) calc(50% + 1.5px)); }
+.fatias .sem { min-width: 10px; background: none; box-shadow: inset 0 0 0 2px var(--warning); }
 .fatias .nada { background: var(--surface-3); }
+.fatias i:first-child { border-top-left-radius: 999px; border-bottom-left-radius: 999px; }
+.fatias i:last-child { border-top-right-radius: 999px; border-bottom-right-radius: 999px; }
 .bloco > .legenda { margin-top: 12px; }
 .estados { margin: auto 0 0; padding: 12px 0 0; list-style: none; }
 .estados li { display: flex; align-items: center; gap: 10px; min-height: 42px; color: var(--text-2); font-size: 14px; }

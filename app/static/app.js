@@ -829,6 +829,7 @@ $("col-testar").addEventListener("click", async () => {
         `<div class="prev-wrap"><table><thead><tr>${r.colunas.map((c) => `<th>${esc(c)}</th>`).join("")}</tr></thead><tbody>` +
         r.linhas.map((l) => `<tr>${r.colunas.map((c) => `<td title="${esc(l[c])}">${esc(l[c])}</td>`).join("")}</tr>`).join("") +
         "</tbody></table></div>";
+      olhaFaixa($("col-preview").querySelector(".prev-wrap"), "Prévia dos dados");
     }
   } catch (err) {
     $("col-preview").textContent = "";
@@ -1716,6 +1717,12 @@ const SECOES_SUB = {
 };
 let secaoAtual = null;
 let entrandoTimer = null;
+// em tela estreita o menu corre para o lado: traz o item ativo para dentro da faixa
+// (mexe so na rolagem do proprio menu, nunca na da pagina)
+function centraMenu() {
+  const faixa = $("menu"), b = faixa.querySelector(".ativo");
+  if (b && faixa.scrollWidth > faixa.clientWidth) faixa.scrollLeft = b.offsetLeft - (faixa.clientWidth - b.offsetWidth) / 2;
+}
 function irPara(secao, atualizaHash = true) {
   if (!SECOES[secao]) secao = "painel";
   const mudou = secao !== secaoAtual;
@@ -1736,12 +1743,8 @@ function irPara(secao, atualizaHash = true) {
     b.classList.toggle("ativo", ativo);
     if (ativo) $("menu").style.setProperty("--ativo", posicao); // o destaque desliza ate aqui (style.css)
     if (ativo) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
-    // em tela estreita o menu corre para o lado: traz o item ativo para dentro da faixa
-    // (mexe so na rolagem do proprio menu, nunca na da pagina)
-    const faixa = b.parentElement;
-    if (ativo && mudou && faixa.scrollWidth > faixa.clientWidth)
-      faixa.scrollLeft = b.offsetLeft - (faixa.clientWidth - b.offsetWidth) / 2;
   });
+  if (mudou) centraMenu();
   $("titulo-view").textContent = SECOES[secao];
   $("sub-view").textContent = SECOES_SUB[secao];
   document.title = `${SECOES[secao]} — Coletor de Dados Públicos`;
@@ -1770,6 +1773,26 @@ document.addEventListener("focusin", (e) => {
   if (sobraEsq > 0) faixa.scrollLeft -= sobraEsq;
   else if (sobraDir > 0) faixa.scrollLeft += Math.min(sobraDir, -sobraEsq); // sem esconder o comeco
 });
+// Faixa que rola e nao tem nada dentro onde o Tab pare: ela mesma recebe o foco, senao quem usa
+// so o teclado nao alcanca as colunas escondidas. So enquanto rola de verdade.
+function olhaFaixa(f, nome) {
+  if (!("ResizeObserver" in window)) return;
+  const olho = new ResizeObserver(() => {
+    const rola = f.scrollWidth > f.clientWidth + 1 || f.scrollHeight > f.clientHeight + 1;
+    if (rola && !f.querySelector("a[href], button, input, select")) {
+      f.tabIndex = 0;
+      f.setAttribute("role", "region");
+      f.setAttribute("aria-label", nome);
+    } else ["tabindex", "role", "aria-label"].forEach((x) => f.removeAttribute(x));
+  });
+  olho.observe(f);
+  olho.observe(f.firstElementChild);
+}
+document.querySelectorAll(".tabela-rolavel").forEach((f) => {
+  // o nome e o do ultimo titulo antes da tabela
+  const antes = [...f.closest(".panel").querySelectorAll("h3, h4")].filter((h) => h.compareDocumentPosition(f) & Node.DOCUMENT_POSITION_FOLLOWING);
+  olhaFaixa(f, "Tabela: " + antes[antes.length - 1].textContent.trim());
+});
 document.addEventListener("click", (e) => {
   const b = e.target.closest("[data-ir]");
   // com Ctrl, Shift ou Cmd o link abre em outra aba, como qualquer link
@@ -1794,5 +1817,6 @@ window.addEventListener("hashchange", () => irPara(location.hash.slice(1), false
     try { inicial = localStorage.getItem("viuInicio") ? localStorage.getItem("secao") : "inicio"; } catch (e) {}
   }
   irPara(inicial, false);
+  document.fonts?.ready.then(centraMenu); // a fonte chega depois e alarga o menu
   try { localStorage.setItem("viuInicio", "1"); } catch (e) {}
 })();

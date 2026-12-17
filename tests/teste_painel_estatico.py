@@ -50,6 +50,11 @@ modos = re.search(r'<select id="col-modo".*?</select>', sem_comentario, flags=re
 valores = re.findall(r'<option value="([a-z_]+)"', modos.group(0)) if modos else []
 check(sorted(valores) == ["arquivo", "arquivos", "json", "planilha", "tabela_html"], f"os cinco tipos de leitura estao no seletor ({valores})")
 
+# o corretor de alguns navegadores manda o texto digitado para a internet: campo de codigo, usuario e token fica fora dele
+segredos = ["col-cab", "col-corpo", "col-url", "aviso-user", "drive-token"]
+com_corretor = [c for c in segredos if not re.search(rf'<(?:input|textarea)\b[^>]*\bid="{c}"[^>]*\bspellcheck="false"', sem_comentario)]
+check(not com_corretor, f"campos de codigo, usuario e token fora do corretor ortografico ({com_corretor})")
+
 # ---------- icones ----------
 desenhos = set(re.findall(r'<symbol id="(i-[a-z0-9-]+)"', sem_comentario))
 usados = set(re.findall(r'<use href="#(i-[a-z0-9-]+)"', sem_comentario + js))

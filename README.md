@@ -307,11 +307,11 @@ app/
 ├── broker.py        # declaração das filas + DLX
 ├── storage.py       # pasta de downloads (gravação atômica)
 ├── http_client.py   # httpx + proxies + User-Agent + tetos de tamanho
-└── static/          # dashboard (HTML/CSS/JS vanilla)
+└── static/          # dashboard (HTML/CSS/JS vanilla): app.js (dados), inicio.js e cena.js (abertura), efeitos.js (luz e inclinação)
 docker-compose.yml   # 9 serviços
 iniciar.bat          # sobe a stack + abre o painel (1ª vez: .env com senhas novas)
 parar.bat            # desliga (dados mantidos)
-ferramentas/         # explorador de arquivos do servidor, criação do .env
+ferramentas/         # explorador de arquivos do servidor, criação do .env, mapa da abertura do painel
 testsite/            # fixture p/ teste E2E local
 ```
 

@@ -169,13 +169,14 @@
   function desenhaMosaico(itens) {
     const porLinha = [8, 11, 14, 17].find((c) => itens.length <= c * (c / 4 + 1)) || 20;
     const r = 10, dx = r * Math.sqrt(3), dy = r * 1.5, linhas = Math.ceil(Math.max(24, itens.length) / porLinha);
-    const canto = (k) => `${(Math.sin((k * Math.PI) / 3) * r * 0.9).toFixed(2)} ${(-Math.cos((k * Math.PI) / 3) * r * 0.9).toFixed(2)}`;
-    const forma = `M${[0, 1, 2, 3, 4, 5].map(canto).join("L")}Z`;
+    const hexagono = (raio) => `M${[0, 1, 2, 3, 4, 5].map((k) => `${(Math.sin((k * Math.PI) / 3) * raio).toFixed(2)} ${(-Math.cos((k * Math.PI) / 3) * raio).toFixed(2)}`).join("L")}Z`;
+    const forma = hexagono(r * 0.9), lado = r * 0.9 * Math.sin(Math.PI / 3);
+    const desenho = { sem: forma + hexagono(r * 0.56), ruim: `${forma}M-${lado} 1.3L${lado} -3.9V-1.3L-${lado} 3.9Z` }; // vazado e partido
     const casas = [...itens.map((i) => SITUACAO[i.status_download] || "espera"), ...Array(Math.max(0, 24 - itens.length)).fill("nada")];
     $("ini-mosaico").innerHTML = `<svg preserveAspectRatio="xMinYMid" viewBox="0 0 ${((porLinha + 0.5) * dx).toFixed(1)} ${(linhas * dy + r * 0.5).toFixed(1)}">` +
       casas.map((classe, n) => {
         const lin = Math.floor(n / porLinha), col = n % porLinha;
-        return `<path class="${classe}" d="${forma}" transform="translate(${(dx * (col + 0.5 + (lin & 1) / 2)).toFixed(1)} ${(dy * lin + r).toFixed(1)})"/>`;
+        return `<path class="${classe}" d="${desenho[classe] || forma}" transform="translate(${(dx * (col + 0.5 + (lin & 1) / 2)).toFixed(1)} ${(dy * lin + r).toFixed(1)})"/>`;
       }).join("") + "</svg>";
     const conta = (classe) => itens.filter((i) => (SITUACAO[i.status_download] || "espera") === classe).length;
     const partes = [["ok", conta("ok"), "baixados"], ["ruim", conta("ruim"), "com falha"], ["sem", conta("sem"), "sem dados na fonte"], ["espera", conta("espera"), "na espera"]].filter(([, n]) => n);

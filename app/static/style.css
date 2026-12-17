@@ -829,22 +829,26 @@ body:not(.pronto) .card-agora .card-value { --osso-luz: rgb(255 255 255 / 0.12);
 .ritmo-grafico { display: flex; flex: 1; flex-direction: column; gap: 8px; min-width: 0; }
 .ritmo-cab { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 20px; }
 .ritmo-legenda { color: var(--muted); font-size: 13px; }
-/* legenda de cores: a forma da marca na cor, e o nome ao lado */
+/* legenda de cores: a forma da marca na cor, e o nome ao lado. A cor nunca vai sozinha, aqui e nos
+   graficos: o que falhou e partido (um corte no meio) e o ambar e vazado. Verde, vermelho e amarelo
+   ficam quase iguais para quem tem daltonismo */
 .legenda { display: flex; flex-wrap: wrap; gap: 2px 14px; color: var(--text-2); font-size: 13px; }
 .legenda:empty { display: none; }
 .legenda > span:not(.osso) { display: inline-flex; align-items: center; gap: 5px; }
-.legenda > span:not(.osso)::before { content: ""; width: 9px; height: 10px; margin-right: 1px; background: var(--c, var(--field-border)); clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%); }
+.legenda > span:not(.osso)::before { content: ""; width: 10px; height: 11px; margin-right: 1px; background: var(--c, var(--field-border)); clip-path: polygon(50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%); }
 .legenda .ok { --c: var(--primary); }
 .legenda .ruim { --c: var(--danger); }
+.legenda > .ruim:not(.osso)::before { clip-path: polygon(0 54%, 0 25%, 50% 0, 100% 25%, 100% 29%, 0 54%, 0 71%, 100% 46%, 100% 75%, 50% 100%, 0 75%, 0 71%); }
 .legenda .sem { --c: var(--warning); }
+.legenda > .sem:not(.osso)::before { clip-path: polygon(evenodd, 50% 0, 100% 25%, 100% 75%, 50% 100%, 0 75%, 0 25%, 50% 0, 50% 23%, 21% 37%, 21% 63%, 50% 77%, 79% 63%, 79% 37%, 50% 23%); }
 .legenda b { color: var(--text); font-variant-numeric: tabular-nums; }
 .ritmo { position: relative; display: flex; align-items: flex-end; height: 72px; border-bottom: 1px solid var(--border-strong); }
 /* a area sensivel e a coluna inteira; a barra fica no meio dela */
 .ritmo > i { position: relative; flex: 1 1 0; align-self: stretch; min-width: 4px; max-width: 48px; }
 .ritmo > i::before { content: ""; position: absolute; bottom: 0; left: 50%; width: min(14px, 100% - 2px); height: max(3px, calc(var(--a) * 100%)); translate: -50% 0; border-radius: 4px 4px 0 0; background: var(--primary); transition: background-color 0.2s; }
 .ritmo > i.nada::before { background: var(--border-strong); }
-.ritmo > i.falha::before { background: var(--danger); }
-.ritmo > i.andando::before { background: var(--warning); animation: pisca 1.2s ease-in-out infinite; }
+.ritmo > i.falha::before { min-height: 7px; background: linear-gradient(162deg, var(--danger) calc(50% - 1.25px), transparent calc(50% - 1px) calc(50% + 1px), var(--danger) calc(50% + 1.25px)); }
+.ritmo > i.andando::before { background: none; box-shadow: inset 0 0 0 2px var(--warning); animation: pisca 1.2s ease-in-out infinite; }
 .ritmo > i:hover::before { background: var(--text); }
 .entrando .ritmo > i::before { transform-origin: bottom; animation: sobe 0.5s var(--ease) backwards; animation-delay: calc(var(--i) * 9ms); }
 @keyframes sobe { from { transform: scaleY(0.02); } }
@@ -971,7 +975,7 @@ td.mono { max-width: 280px; overflow: hidden; color: var(--text-2); text-overflo
 #rel-cobertura td.mono { max-width: none; }
 td.mono a:not(.mini) { display: inline-block; max-width: calc(100% - 36px); overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
 /* a area que rola e a celula que corta o texto recortam o anel de foco: nelas o anel fica por dentro */
-.tabela-rolavel:focus-visible, td.url .mini:focus-visible { outline-offset: -2px; }
+.tabela-rolavel:focus-visible, .prev-wrap:focus-visible, td.url .mini:focus-visible { outline-offset: -2px; }
 /* quando a tabela de fontes ja rola para o lado, o endereco ganha uma largura que da para ler */
 @media (max-width: 860px) { .t-fontes td.url { min-width: 230px; } }
 td input[type="time"] { width: 6.1rem; height: 30px; padding: 0 6px 0 8px; font-size: 13px; }
@@ -1198,7 +1202,7 @@ html[data-troca="bloco"] .vista > *, html[data-troca="bloco"] .cards > *, html[d
   html { scroll-padding-top: 130px; }
   .app { flex-direction: column; }
   /* a lateral vira uma faixa no topo, com o menu correndo para o lado */
-  .lateral { top: 0; flex-direction: row; flex-wrap: wrap; align-items: center; width: 100%; height: auto; margin: 0; border-radius: 0 0 20px 20px; }
+  .lateral { top: 0; flex-direction: row; flex-wrap: wrap; align-items: center; width: 100%; height: auto; margin: 0; border-radius: 0 0 20px 20px; box-shadow: inset 0 -1px 0 rgb(255 255 255 / 0.08), 0 8px 18px -12px rgb(6 30 16 / 0.45); }
   .brand { flex: 1; min-width: 0; padding: 10px 14px; }
   .logo { width: 34px; height: 34px; border-radius: 11px; }
   .logo svg { width: 20px; height: 20px; }
@@ -1252,10 +1256,14 @@ html[data-troca="bloco"] .vista > *, html[data-troca="bloco"] .cards > *, html[d
   #toast { right: 16px; bottom: 16px; }
 }
 
-@media (max-width: 380px) {
+@media (max-width: 430px) {
   /* so cabe a parte principal do nome; o leitor de tela continua lendo inteiro */
   .brand h1 { font-size: 0; }
   .brand h1 b { font-size: 15px; }
+}
+@media (max-width: 340px) {
+  .brand { gap: 10px; padding-right: 8px; }
+  .brand h1 b { font-size: 14px; }
 }
 
 /* ---------- 18. Movimento e transparencia reduzidos ---------- */
