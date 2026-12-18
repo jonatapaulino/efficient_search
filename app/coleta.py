@@ -21,9 +21,7 @@ O endereco (e o corpo do pedido) aceita marcadores:
 - ``{page}``: paginacao por numero (``pagina_inicial``, ``pagina_inicial``+1...);
 - ``{offset}``: paginacao por deslocamento (0, ``passo``, 2x``passo``...);
 - ``{nome}``: uma variavel declarada em ``variaveis`` — a coleta faz um pedido
-  por valor (por combinacao, se houver mais de uma) e o valor vira coluna;
-- ``{todos-municipios-pa}`` / ``{todos-municipios-pa-6}``: os 144 codigos do
-  IBGE separados por virgula, num pedido so.
+  por valor (por combinacao, se houver mais de uma) e o valor vira coluna.
 A paginacao anda ate vir vazia/repetida ou chegar em ``max_paginas``.
 
 ``corpo`` preenchido = o pedido vai por POST. ``filtro`` deixa so as linhas que
@@ -44,7 +42,6 @@ from bs4 import BeautifulSoup
 from pydantic import BaseModel, Field, PrivateAttr, field_validator, model_validator
 
 from app import config, http_client, planilha, rede
-from app.municipios_pa import MUNICIPIOS_PA
 
 log = logging.getLogger(__name__)
 
@@ -54,12 +51,6 @@ PREVIA_MAX_LINHAS = 30_000
 
 _NOME_VAR = re.compile(r"^[a-z][a-z0-9_]{0,29}$")
 _RESERVADOS = {"page", "offset"}
-_FONTES = {
-    "municipios-pa": lambda: [(str(c), n) for c, n in MUNICIPIOS_PA],
-    "municipios-pa-6": lambda: [(str(c)[:6], n) for c, n in MUNICIPIOS_PA],
-}
-# marcadores prontos: a lista inteira num pedido so
-_LISTAS = {f"todos-{k}": (lambda f=f: ",".join(c for c, _ in f())) for k, f in _FONTES.items()}
 
 
 class Variavel(NamedTuple):
@@ -68,8 +59,7 @@ class Variavel(NamedTuple):
 
 
 def le_variaveis(texto: str) -> list[Variavel]:
-    """`nome = valores`, uma por linha. Valores: `a, b, c` | `2018..2025` |
-    `municipios-pa` (codigo de 7 digitos) | `municipios-pa-6` (6 digitos)."""
+    """`nome = valores`, uma por linha. Valores: `a, b, c` | `2018..2025`."""
     out: list[Variavel] = []
     for bruta in (texto or "").splitlines():
         linha = bruta.strip()
@@ -85,9 +75,7 @@ def le_variaveis(texto: str) -> list[Variavel]:
                              "(page e offset são reservados)")
         if any(v.nome == nome for v in out):
             raise ValueError(f"A variável {nome!r} aparece duas vezes")
-        if resto.lower() in _FONTES:
-            valores = tuple(_FONTES[resto.lower()]())
-        elif m := re.fullmatch(r"(-?\d+)\s*\.\.\s*(-?\d+)", resto):
+        if m := re.fullmatch(r"(-?\d+)\s*\.\.\s*(-?\d+)", resto):
             a, b = int(m.group(1)), int(m.group(2))
             if abs(b - a) >= 5000:
                 raise ValueError(f"Intervalo grande demais em {nome!r}: {resto}")
@@ -265,9 +253,6 @@ def combinacoes(cfg: ColetaConfig) -> list[dict]:
 def _monta(texto: str, valores: dict) -> str:
     for nome, valor in valores.items():
         texto = texto.replace("{" + nome + "}", str(valor))
-    for nome, lista in _LISTAS.items():
-        if "{" + nome + "}" in texto:
-            texto = texto.replace("{" + nome + "}", lista())
     return texto
 
 

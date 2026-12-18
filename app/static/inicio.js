@@ -69,16 +69,6 @@
     $("ini-siglas").removeAttribute("aria-busy");
     desenhaRegua();
   });
-  escuta("bases", (bases) => {
-    // quatro bases prontas, uma de cada orgao
-    const vistos = new Set();
-    const prontas = bases.filter((b) => b.config && !vistos.has(b.nome.split(" — ")[0]) && vistos.add(b.nome.split(" — ")[0])).slice(0, 4);
-    $("ini-bases").innerHTML = prontas.map((b, i) => {
-      const [nome, detalhe] = b.nome.split(" — ");
-      return `<li style="--k:${i}"><b>${esc(nome)}</b><span>${esc(detalhe || b.orgao)}</span></li>`;
-    }).join("");
-    $("ini-bases").removeAttribute("aria-busy");
-  });
 
   // ---------- agendamentos: o dia em uma linha de 24 horas ----------
   const regua = $("ini-regua");

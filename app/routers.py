@@ -644,16 +644,6 @@ def _destino_ok(cfg: coleta.ColetaConfig) -> None:
         raise HTTPException(400, str(exc))
 
 
-@router.get("/coletas/catalogo")
-def catalogo_de_bases():
-    """Bases publicas ja conferidas: as que tem coleta automatica vem com a
-    configuracao pronta (o painel preenche o formulario); as outras, com o
-    motivo e o jeito de obter os dados."""
-    from app import catalogo_bases
-
-    return catalogo_bases.lista()
-
-
 @router.post("/coletas", response_model=SecretariaOut, status_code=status.HTTP_201_CREATED)
 def create_coleta(req: ColetaIn, s: Session = Depends(get_session)):
     cfg = coleta.ColetaConfig(**req.model_dump(exclude={"sigla", "is_ativa"}))

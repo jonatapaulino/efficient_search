@@ -185,8 +185,7 @@
         <div class="bloco b-coletar">
           <span class="favo" aria-hidden="true"></span>
           <h4><a href="#coletar" data-ir="coletar">Coletar</a></h4>
-          <p>Escolha uma base já conferida ou cadastre um site novo. Dá para testar e ver as colunas antes de salvar.</p>
-          <ul class="leque" id="ini-bases" aria-busy="true"><li><span class="osso" style="--l:70%"></span></li><li><span class="osso" style="--l:60%"></span></li><li><span class="osso" style="--l:75%"></span></li></ul>
+          <p>Cadastre um site novo. Dá para testar e ver as colunas antes de salvar.</p>
         </div>
         <div class="bloco b-fontes">
           <h4><a href="#fontes" data-ir="fontes">Fontes</a></h4>
@@ -503,7 +502,7 @@
           <span class="panel-ico"><svg class="i" aria-hidden="true"><use href="#i-globo"/></svg></span>
           <div>
             <h3>Fonte de dados — qualquer site</h3>
-            <p class="panel-desc">Para sites que <b>não</b> são só lista de PDFs: uma API (JSON), uma página com tabela ou um arquivo de dados (CSV, planilha, .zip). Escolha uma <b>base pronta</b> ou preencha, clique em <b>Testar</b> para ver as colunas antes de salvar, e a coleta vira um CSV.</p>
+            <p class="panel-desc">Para sites que <b>não</b> são só lista de PDFs: uma API (JSON), uma página com tabela ou um arquivo de dados (CSV, planilha, .zip). Preencha, clique em <b>Testar</b> para ver as colunas antes de salvar, e a coleta vira um CSV.</p>
           </div>
         </div>
       </header>
@@ -511,13 +510,6 @@
         <!-- Formulario em linhas (.col-linha) de campos (.campo = rotulo + controle).
              Grupos que abrem e fecham: <details class="dobra"> com .dobra-corpo e, para varios campos, .grade. -->
         <form id="col-form" class="col-form">
-          <!-- base pronta: o catalogo de bases publicas ja conferidas preenche o formulario -->
-          <div class="col-linha">
-            <label class="campo grow"><span class="rotulo">Base pronta <i>(opcional)</i></span><select id="col-catalogo" title="Bases públicas já conferidas: escolher uma preenche o formulário abaixo">
-              <option value="">— escolher uma base já conferida —</option>
-            </select></label>
-          </div>
-          <div id="col-catalogo-info" class="callout catalogo-info" hidden></div>
           <!-- linha 1: identificacao e tipo de leitura -->
           <div class="col-linha">
             <label class="campo medio"><span class="rotulo">Sigla</span><input id="col-sigla" spellcheck="false" autocapitalize="characters" placeholder="SIGLA" maxlength="20" required></label>
@@ -548,8 +540,8 @@
             <div class="dobra-corpo">
               <div class="grade avancado">
                 <label class="campo"><span class="rotulo">Variáveis <i>— um pedido por valor; o valor vira coluna</i></span>
-                  <textarea id="col-variaveis" spellcheck="false" autocapitalize="none" rows="3" placeholder="ano = 2020..2025&#10;mun = municipios-pa-6" maxlength="4000"></textarea>
-                  <span class="hint">Use <code>{nome}</code> no endereço. Valores: <code>a, b, c</code> · <code>2018..2025</code> · <code>municipios-pa</code> (144 códigos do IBGE, 7 dígitos) · <code>municipios-pa-6</code> (6 dígitos). Todos num pedido só: <code>{todos-municipios-pa}</code>.</span></label>
+                  <textarea id="col-variaveis" spellcheck="false" autocapitalize="none" rows="3" placeholder="ano = 2020..2025&#10;mes = 1..12" maxlength="4000"></textarea>
+                  <span class="hint">Use <code>{nome}</code> no endereço. Valores: <code>a, b, c</code> · <code>2018..2025</code>.</span></label>
                 <label class="campo"><span class="rotulo">Filtro <i>— só as linhas que passam são guardadas</i></span>
                   <textarea id="col-filtro" spellcheck="false" rows="3" placeholder="SG_UF = PA" maxlength="2000"></textarea>
                   <span class="hint"><code>coluna = valor</code> · <code>!=</code> diferente · <code>~</code> contém · <code>!~</code> não contém · <code>^=</code> começa com · <code>a|b</code> um ou outro. Sem diferença de maiúsculas nem acentos.</span></label>
@@ -578,46 +570,6 @@
 
   <!-- ===================== AGENDAMENTOS ===================== -->
   <section class="vista" data-view="agenda">
-    <section class="panel" id="auto-box">
-      <header class="panel-header">
-        <div class="panel-titulo">
-          <span class="panel-ico"><svg class="i" aria-hidden="true"><use href="#i-atualiza"/></svg></span>
-          <div>
-            <h3>Atualização automática dos dados abertos</h3>
-            <p class="panel-desc">Cada atualização entra na fila de coletas (uma por vez) e confere o mês anterior e o atual dos dados marcados. O que já foi baixado é pulado.</p>
-          </div>
-        </div>
-      </header>
-      <div class="panel-corpo">
-        <p class="callout carregando" id="auto-estado">verificando…</p>
-        <div class="linha">
-          <label class="campo medio"><span class="rotulo">Frequência padrão</span>
-            <select id="auto-freq">
-              <option value="diaria">todo dia</option>
-              <option value="semanal">toda segunda-feira</option>
-              <option value="mensal" selected>todo dia 1 do mês</option>
-            </select>
-          </label>
-          <label class="campo estreito"><span class="rotulo">A que horas <i>(Belém)</i></span><input id="auto-hora" type="time" value="03:00"></label>
-        </div>
-        <p class="hint">Cada dado pode ter a sua: escolha ao lado dele ou use “padrão”. Dados que se movimentam no dia a dia (despesas, empenhos, diárias, pagamentos) rendem mais conferindo todo dia.</p>
-        <div class="start-actions">
-          <button type="button" id="auto-todos" class="mini">marcar todos</button>
-          <button type="button" id="auto-nenhum" class="mini">desmarcar todos</button>
-          <button type="button" id="auto-sugestao" class="mini">aplicar sugestão (dados do dia a dia = todo dia)</button>
-        </div>
-        <div id="auto-lista"><div class="auto-itens" aria-hidden="true"><i class="osso osso-item"></i><i class="osso osso-item"></i><i class="osso osso-item"></i><i class="osso osso-item"></i><i class="osso osso-item"></i><i class="osso osso-item"></i><i class="osso osso-item"></i><i class="osso osso-item"></i><i class="osso osso-item"></i></div></div>
-        <p class="hint">A agenda diária de cada fonte (secretarias e Diário Oficial) fica em <button type="button" class="link" data-ir="fontes">Fontes</button>.</p>
-      </div>
-      <!-- rodape preso na base da tela enquanto a lista rola: ligar e salvar sempre a mao -->
-      <div class="barra-salvar">
-        <label class="ajuste">
-          <input id="auto-ativa" type="checkbox" class="switch" role="switch">
-          <span><b>Atualizar sozinho</b><small>Ligado, o sistema confere os dados marcados no horário escolhido.</small></span>
-        </label>
-        <button type="button" id="auto-salvar" class="primary">Salvar</button>
-      </div>
-    </section>
   </section>
 
   <!-- ===================== FONTES ===================== -->
