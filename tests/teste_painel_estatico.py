@@ -42,7 +42,7 @@ carregados = set(re.findall(r'<(?:script|link)\b[^>]*?\b(?:src|href)="([^"#?:]+\
 check(carregados == set(scripts) | set(estilos), f"todo script e estilo da pasta e carregado pela pagina ({sorted(carregados ^ (set(scripts) | set(estilos)))})")
 
 # o formulario da fonte de dados: os campos que a API recebe tem de estar na pagina
-campos = ["col-sigla", "col-modo", "col-url", "col-caminho", "col-max", "col-ini",
+campos = ["col-catalogo", "col-catalogo-info", "col-sigla", "col-modo", "col-url", "col-caminho", "col-max", "col-ini",
           "col-passo", "col-cabecalho-linha", "col-render", "col-variaveis", "col-filtro", "col-corpo", "col-cab",
           "col-testar", "col-salvar", "col-preview"]
 check(all(c in ids_html for c in campos), f"campos da fonte de dados presentes ({[c for c in campos if c not in ids_html]})")

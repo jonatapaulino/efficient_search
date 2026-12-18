@@ -710,6 +710,8 @@ details.dobra > summary:hover { background: var(--surface-2); color: var(--text)
 /* fonte de dados: grupo avancado em duas colunas alinhadas pelo topo, e o aviso da base pronta */
 .grade.avancado { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 16px 20px; }
 .grade.avancado .hint { font-size: 12.5px; line-height: 1.6; }
+.catalogo-info .catalogo-meta { margin-left: 10px; color: var(--muted); font-size: 12.5px; }
+.catalogo-info p { margin: 4px 0 0; }
 @media (max-width: 760px) { .grade.avancado { grid-template-columns: minmax(0, 1fr); } }
 /* no celular os campos de numero dividem uma linha, em vez de uma linha para cada */
 @media (max-width: 640px) { #col-form .campo.estreito { flex: 1 1 84px; } }
@@ -883,6 +885,9 @@ details.tecnico > summary:hover { background: var(--surface-3); color: var(--tex
 .sub-cab { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px 16px; padding: 14px 20px; }
 .sub-cab h4 { font-size: 14px; font-weight: 650; }
 .barra-filtros { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 16px; padding: 14px 20px; border-bottom: 1px solid var(--border); }
+/* rodape que acompanha a rolagem: salvar sempre a mao em listas longas */
+.barra-salvar { position: sticky; bottom: 0; z-index: 5; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px; padding: 12px 20px; border-top: 1px solid var(--border); border-radius: 0 0 15px 15px; background: rgb(255 255 255 / 0.9); background: color-mix(in srgb, var(--surface) 86%, transparent); box-shadow: 0 -10px 22px -18px rgb(8 20 13 / 0.45); -webkit-backdrop-filter: saturate(1.4) blur(12px); backdrop-filter: saturate(1.4) blur(12px); }
+.barra-salvar .ajuste { flex: 1 1 320px; justify-content: flex-start; gap: 12px; padding: 0; border: 0; background: none; }
 .filters select { max-width: 240px; }
 .exportar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 
@@ -895,6 +900,16 @@ details.tecnico > summary:hover { background: var(--surface-3); color: var(--tex
 .resumo .atencao { border-color: rgb(154 103 0 / 0.3); border-color: color-mix(in srgb, var(--warning) 32%, transparent); background: var(--warning-soft); color: var(--warning-text); }
 .resumo .atencao b { color: var(--warning-text); }
 
+/* lista de dados da atualizacao automatica */
+.auto-grupo + .auto-grupo { margin-top: 18px; }
+.auto-grupo h4 { margin-bottom: 8px; color: var(--text-2); font-size: 13px; font-weight: 600; }
+.auto-itens { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 8px; }
+.auto-item { display: flex; align-items: center; gap: 10px; min-width: 0; min-height: 44px; padding: 4px 6px 4px 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); cursor: pointer; transition: background-color 0.25s var(--ease-hover), border-color 0.25s var(--ease-hover); }
+.auto-item:hover { border-color: var(--border-strong); background: var(--surface-2); }
+.auto-item:has(.auto-ck:checked) { border-color: var(--primary); background: var(--primary-soft); }
+.auto-nome { flex: 1; min-width: 0; color: var(--text-2); font-size: 13.5px; font-weight: 500; line-height: 1.3; }
+.auto-item:has(.auto-ck:checked) .auto-nome { color: var(--text); }
+.auto-item select { flex: none; width: 112px; height: 32px; font-size: 13px; }
 
 /* passos numerados */
 ol.passos { display: grid; gap: 10px; margin: 0; padding: 0; color: var(--text-2); font-size: 13.5px; list-style: none; counter-reset: passo; }
@@ -1008,6 +1023,7 @@ td.empty.erro::before { background: var(--danger-text); -webkit-mask-image: var(
 .osso::after, .ossos::after { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 25%, var(--osso-luz) 50%, transparent 75%); transform: translate3d(-100%, 0, 0); animation: varre 1.5s ease-in-out infinite; }
 .osso { display: inline-block; width: var(--l, 8em); max-width: 100%; height: 0.82em; border-radius: 999px; vertical-align: -0.04em; }
 .osso.ficha { height: 32px; }
+.osso-item { width: 100%; height: 44px; border-radius: 12px; }
 td.esq { height: auto; padding: 0 !important; background: repeating-linear-gradient(transparent 0 49px, var(--border) 49px 50px); }
 tbody tr:has(td.esq):hover { background: transparent; }
 .ossos { height: 400px; -webkit-mask: var(--barras) 0 0 / 100% 50px repeat-y; mask: var(--barras) 0 0 / 100% 50px repeat-y; }
@@ -1223,6 +1239,9 @@ html[data-troca="bloco"] .vista > *, html[data-troca="bloco"] .cards > *, html[d
   .ritmo-txt { flex: none; }
   .cta { width: 100%; justify-content: flex-start; }
   .panel-header, .sub-cab, .barra-filtros { padding: 14px 16px; }
+  .barra-salvar { flex-wrap: nowrap; padding: 10px 16px; }
+  .barra-salvar .ajuste { flex: 1 1 auto; }
+  .barra-salvar .ajuste small { display: none; }
   .panel-corpo { padding: 16px; }
   .resumo { padding: 12px 16px; }
   .pagination { padding: 10px 16px; }
@@ -1231,6 +1250,7 @@ html[data-troca="bloco"] .vista > *, html[data-troca="bloco"] .cards > *, html[d
   th:last-child, td:last-child { padding-right: 16px; }
   .campo.cresce, .campo.grow, .campo.medio, .campo.estreito, .linha .grow, .col-linha .grow, .inline-form .grow { flex: 1 1 100%; }
   .filters, .filters select, .filters input { width: 100%; max-width: none; }
+  .auto-itens { grid-template-columns: minmax(0, 1fr); }
   .acoes > button, .start-actions > button { flex: 1 1 auto; }
   .dlg-rodape > button { flex: 1 1 auto; }
   #toast { right: 16px; bottom: 16px; }

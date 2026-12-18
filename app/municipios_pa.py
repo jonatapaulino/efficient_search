@@ -3,8 +3,8 @@
 Fonte: API de localidades do IBGE
 (https://servicodados.ibge.gov.br/api/v1/localidades/estados/15/municipios),
 lida em 14/12/2026. O codigo de 6 digitos usado por varios sistemas (SIOPS,
-Atlas da Violencia, IFDM) e o de 7 sem o ultimo digito. Usada so para gerar
-o mapa da abertura do painel (ferramentas/gerar_mapa_para.py)."""
+Atlas da Violencia, IFDM) e o de 7 sem o ultimo digito. Serve as variaveis
+prontas da coleta generica ("municipios-pa"...), ver app/coleta.py."""
 
 MUNICIPIOS_PA = (
     (1500107, "Abaetetuba"),

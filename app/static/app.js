@@ -681,7 +681,7 @@ function colAjustaModo() {
 $("col-modo").addEventListener("change", colAjustaModo);
 colAjustaModo();
 
-// Preenche o formulario com a configuracao de uma fonte (em edicao)
+// Preenche o formulario com uma configuracao (fonte em edicao ou base do catalogo)
 function colPreenche(c) {
   $("col-modo").value = c.modo;
   $("col-url").value = c.url;
@@ -707,11 +707,83 @@ function colLimpa() {
   $("col-cancelar-edicao").hidden = true;
   $("col-estado").textContent = "";
   $("col-preview").innerHTML = "";
+  $("col-catalogo-info").hidden = true;
   $("col-avancado").open = false;
+  colDoCatalogo = false;
+  colSiglaDoCatalogo = "";
   colAjustaModo();
 }
 $("col-cancelar-edicao").addEventListener("click", colLimpa);
 
+// ---------- bases prontas (catalogo) ----------
+
+let colCatalogo = [];
+let colDoCatalogo = false; // o formulario mostra a receita de uma base, sem edicao de quem usa
+let colSiglaDoCatalogo = ""; // sigla que o catalogo pos (trocar de base troca a sigla; a digitada fica)
+$("col-form").addEventListener("input", (e) => {
+  if (e.target.id !== "col-catalogo") colDoCatalogo = false;
+});
+const COL_SITUACAO = {
+  automatica: "Coleta automática",
+  pesada: "Automática, com arquivo grande — leia a observação",
+  manual: "Sem via automática (o motivo e como obter)",
+};
+
+async function colCarregaCatalogo() {
+  try {
+    colCatalogo = await api("/coletas/catalogo");
+    avisa("bases", colCatalogo);
+  } catch (err) {
+    return; // sem catalogo o formulario segue funcionando
+  }
+  const sel = $("col-catalogo");
+  for (const [situacao, titulo] of Object.entries(COL_SITUACAO)) {
+    const grupo = document.createElement("optgroup");
+    grupo.label = titulo;
+    for (const b of colCatalogo.filter((x) => x.situacao === situacao)) {
+      const o = document.createElement("option");
+      o.value = b.id;
+      o.textContent = b.nome;
+      grupo.appendChild(o);
+    }
+    if (grupo.children.length) sel.appendChild(grupo);
+  }
+}
+
+$("col-catalogo").addEventListener("change", () => {
+  const b = colCatalogo.find((x) => x.id === $("col-catalogo").value);
+  const info = $("col-catalogo-info");
+  info.hidden = !b;
+  if (!b) return;
+  const fonte = `<b>${esc(b.nome)}</b><span class="catalogo-meta">${esc(b.orgao)} · conferida em ${esc(b.conferido_em)}</span>`;
+  info.className = "callout catalogo-info" + (b.config ? (b.situacao === "pesada" ? " aviso" : " ok") : " aviso");
+  if (!b.config) {
+    info.innerHTML = `${fonte}<p><b>Sem coleta automática.</b> ${esc(b.motivo)}</p><p><b>Como obter:</b> ${esc(b.como_obter)}</p>`;
+    // a receita da base escolhida antes nao pode ficar parecendo a desta
+    if (colDoCatalogo && !colEditandoId) {
+      const sigla = $("col-sigla").value;
+      $("col-form").reset();
+      $("col-catalogo").value = b.id;
+      if (sigla !== colSiglaDoCatalogo) $("col-sigla").value = sigla;
+      $("col-avancado").open = false;
+      $("col-preview").innerHTML = "";
+      colDoCatalogo = false;
+      colSiglaDoCatalogo = "";
+      colAjustaModo();
+    }
+    return;
+  }
+  info.innerHTML = `${fonte}<p>${esc(b.obs)}</p>`;
+  colPreenche(b.config);
+  const sigla = $("col-sigla");
+  if (!colEditandoId && (!sigla.value.trim() || sigla.value === colSiglaDoCatalogo)) {
+    sigla.value = b.sigla || "";
+    colSiglaDoCatalogo = sigla.value;
+  }
+  colDoCatalogo = true;
+  $("col-preview").innerHTML = "";
+});
+colCarregaCatalogo();
 
 function editarColeta(id) {
   const s = secretariasCache.find((x) => x.id === id);
@@ -720,6 +792,8 @@ function editarColeta(id) {
   colEditandoId = id;
   $("col-sigla").value = s.sigla;
   $("col-sigla").disabled = true;
+  $("col-catalogo").value = "";
+  $("col-catalogo-info").hidden = true;
   colPreenche(c);
   $("col-cancelar-edicao").hidden = false;
   $("col-estado").textContent = `editando ${s.sigla}`;
@@ -1382,8 +1456,71 @@ function poeEstado(id, texto, tom = "") {
 }
 
 // ---------- Atualização automática dos dados abertos ----------
-// tela de Agendamentos vazia: o inicio recebe "nada agendado" para a regua das 24 horas
-avisa("auto", { ativa: false, datasets: [], hora: "" });
+// A lista vem em grupos, pelo prefixo do nome interno do dado (sem prefixo = primeiro grupo),
+// na ordem em que a API manda
+const AUTO_GRUPOS = [
+  ["tjpa_", "TJPA — Tribunal de Justiça"], ["dpepa_", "DPE-PA — Defensoria Pública"],
+  ["alepa_", "ALEPA — Assembleia Legislativa"], ["tcm_", "TCM-PA — Tribunal de Contas dos Municípios"],
+  ["mppa_", "MPPA — Ministério Público"], ["sigplan_", "SIGPLAN"],
+];
+const AUTO_GRUPO_GERAL = "Portal da Transparência do Estado e Diário Oficial";
+const autoGrupoDe = (slug) => (AUTO_GRUPOS.find(([prefixo]) => slug.startsWith(prefixo)) || [null, AUTO_GRUPO_GERAL])[1];
+
+// carrega UMA vez (nao em refreshAll: apagaria as marcacoes em andamento)
+async function loadAuto() {
+  try {
+    const c = await api("/dados-automaticos");
+    avisa("auto", c);
+    $("auto-freq").value = c.frequencia;
+    $("auto-hora").value = c.hora;
+    $("auto-ativa").checked = !!c.ativa;
+    const marcados = new Set(c.datasets);
+    autoSugestao = c.sugestao_diaria || [];
+    const esp = c.frequencias || {};
+    const opt = (v, t, atual) => `<option value="${v}"${atual === v ? " selected" : ""}>${t}</option>`;
+    const grupos = new Map();
+    c.disponiveis.forEach((d) => {
+      const g = autoGrupoDe(d.slug);
+      if (!grupos.has(g)) grupos.set(g, []);
+      grupos.get(g).push(d);
+    });
+    $("auto-lista").innerHTML = [...grupos].map(([grupo, dados]) =>
+      `<div class="auto-grupo"><h4>${esc(grupo)}</h4><div class="auto-itens">` + dados.map((d) =>
+        `<label class="auto-item" title="${esc(d.nome)}"><input type="checkbox" class="auto-ck" value="${esc(d.slug)}"${marcados.has(d.slug) ? " checked" : ""}>` +
+        `<span class="auto-nome">${esc(d.nome)}</span>` +
+        `<select class="auto-f" data-slug="${esc(d.slug)}" aria-label="Frequência de ${esc(d.nome)}">${opt("", "padrão", esp[d.slug] || "")}${opt("diaria", "todo dia", esp[d.slug])}` +
+        `${opt("semanal", "segunda", esp[d.slug])}${opt("mensal", "dia 1", esp[d.slug])}</select></label>`
+      ).join("") + `</div></div>`
+    ).join("");
+    const nome = { diaria: "todo dia", semanal: "toda segunda-feira", mensal: "todo dia 1" };
+    const cont = {};
+    c.datasets.forEach((s) => { const f = esp[s] || c.frequencia; cont[f] = (cont[f] || 0) + 1; });
+    const resumo = Object.keys(nome).filter((f) => cont[f]).map((f) => `${cont[f]} ${nome[f]}`).join(", ");
+    if (c.ativa) poeEstado("auto-estado", `Ativo: ${c.datasets.length} dado(s) (${resumo}), às ${c.hora} (Belém).`, "ok");
+    else poeEstado("auto-estado", "Desativado: nenhum dado se atualiza sozinho. Marque o que quer, salve e ligue “Atualizar sozinho”.");
+  } catch (e) {
+    poeEstado("auto-estado", "Não consegui consultar a atualização automática agora.", "erro");
+  }
+}
+$("auto-todos").addEventListener("click", () => document.querySelectorAll(".auto-ck").forEach((c) => { c.checked = true; }));
+$("auto-nenhum").addEventListener("click", () => document.querySelectorAll(".auto-ck").forEach((c) => { c.checked = false; }));
+let autoSugestao = [];
+$("auto-sugestao").addEventListener("click", () => {
+  document.querySelectorAll(".auto-f").forEach((s) => { if (autoSugestao.includes(s.dataset.slug)) s.value = "diaria"; });
+  toast("Sugestão aplicada: confira e clique em Salvar");
+});
+$("auto-salvar").addEventListener("click", async () => {
+  const datasets = [...document.querySelectorAll(".auto-ck:checked")].map((c) => c.value);
+  const frequencias = {};
+  document.querySelectorAll(".auto-f").forEach((s) => { if (s.value) frequencias[s.dataset.slug] = s.value; });
+  try {
+    await api("/dados-automaticos", { method: "PUT", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ datasets, frequencias, frequencia: $("auto-freq").value, hora: $("auto-hora").value, ativa: $("auto-ativa").checked }) });
+    toast("Atualização automática salva");
+    loadAuto();
+  } catch (e) { toast(e.message, true); }
+});
+loadAuto();
 
 // ---------- Aviso por e-mail de arquivos novos ----------
 // carrega UMA vez (nao em refreshAll: apagaria o que a pessoa esta digitando)

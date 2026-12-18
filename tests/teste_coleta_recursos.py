@@ -16,9 +16,10 @@ import openpyxl
 from pydantic import ValidationError
 from sqlalchemy import select
 
-from app import coleta, config, storage, tasks
+from app import catalogo_bases, coleta, config, routers, storage, tasks
 from app.database import SessionLocal, init_db
 from app.models import Documento, DownloadStatus, JobPending, JobStatus, ScrapingJob, Secretaria
+from app.municipios_pa import MUNICIPIOS_PA
 
 falhas = 0
 
@@ -52,6 +53,13 @@ check([x.nome for x in v] == ["ano", "uf", "volta"], "variaveis: uma por linha, 
 check([a for a, _ in v[0].valores] == ["2023", "2024", "2025"], "intervalo 2023..2025")
 check([a for a, _ in v[1].valores] == ["PA", "AM", "AP"], "lista separada por virgula (espacos saem)")
 check([a for a, _ in v[2].valores] == ["3", "2", "1"], "intervalo decrescente")
+m7 = coleta.le_variaveis("mun = municipios-pa")[0].valores
+m6 = coleta.le_variaveis("mun = municipios-pa-6")[0].valores
+check(len(MUNICIPIOS_PA) == 144 and len({c for c, _ in MUNICIPIOS_PA}) == 144, "tabela: 144 municipios, sem repetir")
+check(len(m7) == 144 and ("1501402", "Belém") in m7 and all(len(c) == 7 and c.startswith("15") for c, _ in m7),
+      "municipios-pa: 144 codigos de 7 digitos, com o nome")
+check(len(m6) == 144 and ("150140", "Belém") in m6 and len({c for c, _ in m6}) == 144,
+      "municipios-pa-6: 144 codigos de 6 digitos, sem repetir")
 
 U = "https://dados.exemplo.invalid/api/{mun}/{ano}"
 for texto, trecho in (
@@ -65,9 +73,9 @@ check("não é usada" in invalida(url="https://x.exemplo.invalid/a", variaveis="
       "variavel declarada e nao usada no endereco: erro (nao faz pedidos repetidos calado)")
 check(invalida(url="https://x.exemplo.invalid/a", corpo='{"a": {ano}}', variaveis="ano = 2020") == "",
       "variavel usada so no corpo do pedido: aceita")
-m = invalida(url="https://x.exemplo.invalid/{a}/{b}", variaveis="a = 1..144\nb = 1..14")
+m = invalida(url="https://x.exemplo.invalid/{a}/{b}", variaveis="a = municipios-pa\nb = 1..14")
 check("2016 pedidos" in m and "COLETA_MAX_COMBINACOES" in m, f"combinacoes acima do limite: recusa ({m[:80]})")
-check(invalida(url="https://x.exemplo.invalid/{a}/{b}", variaveis="a = 1..144\nb = 1..13") == "",
+check(invalida(url="https://x.exemplo.invalid/{a}/{b}", variaveis="a = municipios-pa\nb = 1..13") == "",
       "144 x 13 = 1872 combinacoes: dentro do limite")
 for url in ("https://{h}/x", "https://api.exemplo.invalid{x}/a", "https://{u}api.exemplo.invalid/a"):
     check("nome do site" in invalida(url=url, variaveis="h = a\nx = b\nu = c"), f"marcador no nome do site e recusado: {url}")
@@ -81,12 +89,16 @@ check("JavaScript" in invalida(url="https://x.exemplo.invalid/a", modo="tabela_h
 check(coleta.ColetaConfig(**json.loads('{"url": "https://x.exemplo.invalid/a?p={page}", "modo": "json", "max_paginas": 3}'))
       .passo == 0, "configuracao antiga (sem os campos novos) continua valendo")
 
-c = coleta.ColetaConfig(url=U, variaveis="mun = 150010, 150020, 150030\nano = 2024, 2025")
+c = coleta.ColetaConfig(url=U, variaveis="mun = municipios-pa-6\nano = 2024, 2025")
 combos = coleta.combinacoes(c)
-check(len(combos) == 6 and combos[0]["valores"] == {"mun": "150010", "ano": "2024"}
-      and combos[0]["colunas"] == {"mun": "150010", "ano": "2024"},
-      "combinacoes: produto das variaveis; cada valor vira coluna")
+check(len(combos) == 288 and combos[0]["valores"] == {"mun": "150010", "ano": "2024"}
+      and combos[0]["colunas"] == {"mun": "150010", "mun_nome": "Abaetetuba", "ano": "2024"},
+      "combinacoes: produto das variaveis; municipio ganha a coluna do nome")
 check(coleta.primeiro_endereco(c) == "https://dados.exemplo.invalid/api/150010/2024", "primeiro endereco montado")
+todos = coleta.primeiro_endereco(coleta.ColetaConfig(url="https://d.exemplo.invalid/s/{todos-municipios-pa-6}"))
+check(todos.count(",") == 143 and "150140" in todos and "{" not in todos, "{todos-municipios-pa-6}: os 144 codigos num endereco so")
+check(len(coleta.primeiro_endereco(coleta.ColetaConfig(url="https://d.exemplo.invalid/s/{todos-municipios-pa}"))
+          .rsplit("/", 1)[1].split(",")[0]) == 7, "{todos-municipios-pa}: codigos de 7 digitos")
 
 # ---------- 2. filtro ----------
 LINHAS = [{"UF": "PA", "Município": "Belém", "n": 10, "obs": ""}, {"UF": "pa", "Município": "Santarém", "n": 2, "obs": "x"},
@@ -272,9 +284,9 @@ e = erro_de(lambda: coleta_de(url=f"{B}/mun/{{mun}}", variaveis="mun = 1, 2"))
 check(isinstance(e, httpx.HTTPStatusError), "todas as combinacoes com 404: erro (o endereco esta errado)")
 e = erro_de(lambda: coleta_de(url=f"{B}/mun/{{mun}}", variaveis="mun = 1"))
 check(isinstance(e, httpx.HTTPStatusError), "uma combinacao so, com 404: erro")
-r = coleta_de(url=f"{B}/mun/{{mun}}", variaveis="mun = 150010..150040", filtro="valor = 20", avisos=(av := []))
-check(r == [{"mun": "150020", "indicador": "1.1", "valor": 20}] and "29 de 31" in av[0],
-      f"31 combinacoes: filtro aplicado, 29 sem dados no aviso ({r}, {av})")
+r = coleta_de(url=f"{B}/mun/{{mun}}", variaveis="mun = municipios-pa-6", filtro="valor = 20", avisos=(av := []))
+check(r == [{"mun": "150020", "mun_nome": "Acará", "indicador": "1.1", "valor": 20}] and "142 de 144" in av[0],
+      f"144 municipios: nome na coluna <var>_nome, filtro aplicado, 142 sem dados no aviso ({r}, {av})")
 r = coleta_de(url=f"{B}/mun/{{mun}}", variaveis="mun = 150010, 150020", filtro="mun = 150020")
 check([x["mun"] for x in r] == ["150020"], "filtro pode usar a coluna da variavel")
 
@@ -328,8 +340,8 @@ config.ARQUIVO_MAX_BYTES = antes
 check(isinstance(e, ValueError) and "ARQUIVO_MAX_BYTES" in str(e), f"arquivo acima do teto: recusado ({e})")
 
 # pre-visualizacao
-t = coleta.testar(coleta.ColetaConfig(url=f"{B}/mun/{{mun}}", variaveis="mun = 150010..150040"))
-check(t["total_na_pagina"] == 1 and t["combinacoes"] == 31 and t["colunas"][:1] == ["mun"] and not t["parcial"],
+t = coleta.testar(coleta.ColetaConfig(url=f"{B}/mun/{{mun}}", variaveis="mun = municipios-pa-6"))
+check(t["total_na_pagina"] == 1 and t["combinacoes"] == 144 and t["colunas"][:2] == ["mun", "mun_nome"] and not t["parcial"],
       f"Testar com variaveis: so o 1o pedido, e diz quantos serao ({t['combinacoes']})")
 pedidos.clear()
 t = coleta.testar(coleta.ColetaConfig(url=f"{B}/offset?start={{offset}}&count=3", passo=3, max_paginas=10))
@@ -360,6 +372,21 @@ check(t["total_na_pagina"] == 3 and t["linhas"][0]["tipo"] == "application/octet
       and [x["endereço"][-3:] for x in t["linhas"]] == ["n=1", "n=2", "n=3"], f"Testar no modo arquivo: lista os enderecos ({t['linhas'][0]})")
 e = erro_de(lambda: coleta.testar(coleta.ColetaConfig(url=f"{B}/login", modo="arquivo")))
 check(isinstance(e, ValueError) and "página (HTML)" in str(e), "Testar no modo arquivo: pagina no lugar do arquivo e erro")
+
+# ---------- 6. catalogo de bases prontas ----------
+cat = catalogo_bases.lista()
+ids = [b["id"] for b in cat]
+check(len(ids) == len(set(ids)) and len(cat) >= 20, f"catalogo: {len(cat)} bases, ids unicos")
+auto = [b for b in cat if b["situacao"] in ("automatica", "pesada")]
+check(all(b.get("config") and b.get("obs") and b.get("sigla") and len(b["sigla"]) <= 20 for b in auto),
+      f"toda base automatica tem configuracao valida, observacao e sigla ({len(auto)})")
+check(all(not b.get("config") and b.get("motivo") and b.get("como_obter") for b in cat if b["situacao"] == "manual"),
+      "toda base sem via automatica diz o motivo e como obter")
+check(all(b["config"]["url"].startswith("https://") for b in auto), "todas as receitas usam https")
+check(routers.catalogo_de_bases() == cat, "rota /coletas/catalogo devolve o catalogo")
+for b in auto:  # nenhuma receita pode quebrar a conferencia de destino do cadastro
+    routers._destino_ok(coleta.ColetaConfig(**b["config"]))
+check(True, "o primeiro endereco de cada receita passa pela conferencia de destino")
 
 # ---------- 7. tarefas: do pedido ao arquivo gravado ----------
 init_db()
